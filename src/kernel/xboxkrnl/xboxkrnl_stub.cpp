@@ -102,7 +102,7 @@ REX_EXPORT_STUB(__imp__NomnilGetExtension);
 REX_EXPORT_STUB(__imp__NomnilSetLed);
 REX_EXPORT_STUB(__imp__NomnilStartCloseDevice);
 REX_EXPORT_STUB(__imp__NullCableRequest);
-REX_EXPORT_STUB(__imp__PsCamDeviceRequest);
+// PsCamDeviceRequest: xboxkrnl_nui_camera.cpp
 REX_EXPORT_STUB(__imp__RmcDeviceRequest);
 REX_EXPORT_STUB(__imp__TidDeviceRequest);
 REX_EXPORT_STUB(__imp__TitleDeviceAuthRequest);

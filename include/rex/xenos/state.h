@@ -332,7 +332,7 @@ constexpr u32 kMaxResolveSize = (1 << kResolveSizeBits) - kResolveAlignmentPixel
 enum class CopyCommand : u32 {
   kRaw = 0,
   kConvert = 1,
-  kConstantOne = 2,
+  kConvertTo1111 = 2,
   kNull = 3,
 };
 

@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdio>
+
 #include "xam/xam_state.h"
 #include "xam/xam_ui.h"
 #include <rex/logging/log_category.h>
@@ -78,6 +80,27 @@ u32 XNotifyGetNext_entry(u32 handle, u32 match_id, MappedU32 id_ptr, MappedU32 p
     dequeued = listener->DequeueByID(match_id, &param);
   } else {
     dequeued = listener->Dequeue(&id, &param);
+  }
+
+  // Deliver the system NUI hardware-status notification on empty polls, because listeners are
+  // created at different times during boot. The parameter is a bit set: Kinect Party's handler
+  // (0x82BF428C) treats 0x4 or 0x40 as "the sensor needs attention" and pauses the activity
+  // holder (a pause requested while loading is applied as soon as the activity starts), and
+  // treats 0x1|0x2 with neither of those as "ready" and resumes. So send 3, a bounded number of
+  // times.
+  static u32 nui_status_polls = 0;
+  static u32 nui_status_sent = 0;
+  if (!dequeued && (!match_id || match_id == 0x00060019) && nui_status_sent < 20 &&
+      (nui_status_polls++ % 60) == 0) {
+    ++nui_status_sent;
+    id = 0x00060019;
+    param = 3;
+    dequeued = true;
+    static u32 injected = 0;
+    if (injected++ < 12) {
+      std::fprintf(stderr, "[notify] injected NUI hardware status ready=3 (handle=0x%08X)\n",
+                   handle);
+    }
   }
 
   *id_ptr = dequeued ? id : 0;

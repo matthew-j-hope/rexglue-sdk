@@ -70,6 +70,7 @@ namespace shaders {
 #include "../shaders/vulkan_spirv/resolve_full_64bpp_scaled_cs.h"
 #include "../shaders/vulkan_spirv/resolve_full_8bpp_cs.h"
 #include "../shaders/vulkan_spirv/resolve_full_8bpp_scaled_cs.h"
+#include "../shaders/vulkan_spirv/resolve_dxt3aas1111_cs.h"
 }  // namespace shaders
 
 const VulkanRenderTargetCache::ResolveCopyShaderCode
@@ -97,6 +98,7 @@ const VulkanRenderTargetCache::ResolveCopyShaderCode
          shaders::kResolveFull64BPPScaledCS, sizeof(shaders::kResolveFull64BPPScaledCS)},
         {shaders::kResolveFull128BPPCS, sizeof(shaders::kResolveFull128BPPCS),
          shaders::kResolveFull128BPPScaledCS, sizeof(shaders::kResolveFull128BPPScaledCS)},
+        {shaders::resolve_dxt3aas1111_cs, sizeof(shaders::resolve_dxt3aas1111_cs), nullptr, 0},
 };
 
 const VulkanRenderTargetCache::TransferPipelineLayoutInfo
@@ -564,8 +566,17 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
     const draw_state::ResolveCopyShaderTraits& resolve_copy_shader_info =
         draw_state::kResolveCopyShaderInfo[i];
     const ResolveCopyShaderCode& resolve_copy_shader_code = kResolveCopyShaders[i];
-    REX_ASSERT(resolve_copy_shader_code.unscaled && resolve_copy_shader_code.unscaled_size_bytes &&
-               resolve_copy_shader_code.scaled && resolve_copy_shader_code.scaled_size_bytes);
+    REX_ASSERT(resolve_copy_shader_code.unscaled &&
+               resolve_copy_shader_code.unscaled_size_bytes);
+    if (!resolve_copy_shader_code.unscaled) {
+      resolve_copy_pipelines_[i] = VK_NULL_HANDLE;
+      continue;
+    }
+    if (draw_resolution_scaled && !resolve_copy_shader_code.scaled) {
+      // Some copy shaders (DXT3A as 1_1_1_1) are only implemented unscaled.
+      resolve_copy_pipelines_[i] = VK_NULL_HANDLE;
+      continue;
+    }
     VkPipeline resolve_copy_pipeline = gpu::vulkan::objects::CreateComputePipeline(
         vulkan_device, resolve_copy_pipeline_layout_,
         draw_resolution_scaled ? resolve_copy_shader_code.scaled

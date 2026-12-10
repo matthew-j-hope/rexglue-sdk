@@ -140,10 +140,8 @@ REX_EXPORT_STUB(__imp__XAudioGetRenderDriverThread);
 REX_EXPORT_STUB(__imp__XAudioSetSpeakerConfig);
 REX_EXPORT_STUB(__imp__XAudioOverrideSpeakerConfig);
 REX_EXPORT_STUB(__imp__XAudioSuspendRenderDriverClients);
-REX_EXPORT_STUB(__imp__XAudioRegisterRenderDriverMECClient);
-REX_EXPORT_STUB(__imp__XAudioUnregisterRenderDriverMECClient);
-REX_EXPORT_STUB(__imp__XAudioCaptureRenderDriverFrame);
-REX_EXPORT_STUB(__imp__XAudioGetRenderDriverTic);
+// The MEC client, XAudioCaptureRenderDriverFrame and XAudioGetRenderDriverTic are in
+// xboxkrnl_nui_mic.cpp.
 REX_EXPORT_STUB(__imp__XAudioSetDuckerLevel);
 REX_EXPORT_STUB(__imp__XAudioIsDuckerEnabled);
 REX_EXPORT_STUB(__imp__XAudioGetDuckerLevel);

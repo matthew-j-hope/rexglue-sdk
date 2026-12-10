@@ -91,8 +91,21 @@ inline bool IsPrimitivePolygonal(const xenos::RegisterFile& regs) {
 }
 
 /** Reports whether any samples to rasterize can be generated with the current state. */
+/**
+ * Reports whether the shader exports of the draw are discarded instead of written to the frame
+ * buffer (SQ_PROGRAM_CNTL::vs_export_mode kMultipass). The shaders still run, so a pass whose only
+ * result is a pixel shader memory export (Kinect's skeletal tracker) must still be rasterized.
+ */
+REX_GPU_XENOS_API bool IsFrameBufferExportSuppressed(const xenos::RegisterFile& regs);
+
+/**
+ * Reports whether any samples to rasterize can be generated with the current state.
+ * pixel_shader_memexports keeps draws with a suppressed frame buffer export whose pixel shader
+ * writes to memory; every caller must pass the same value for a draw.
+ */
 REX_GPU_XENOS_API bool IsRasterizationPotentiallyDone(const xenos::RegisterFile& regs,
-                                                      bool primitive_polygonal);
+                                                      bool primitive_polygonal,
+                                                      bool pixel_shader_memexports = false);
 
 /** Reports whether the depth test fails every sample and nothing else can write. */
 REX_GPU_XENOS_API bool IsDepthTestNeverPassing(const xenos::RegisterFile& regs);
@@ -375,6 +388,7 @@ enum class ResolveCopyShaderIndex : u8 {
   kFull32bpp,
   kFull64bpp,
   kFull128bpp,
+  kDXT3AAs1111,
 
   kCount,
   kUnknown = kCount,
@@ -412,6 +426,14 @@ struct REX_GPU_XENOS_API ResolveCopyShaderConstants {
   };
   DestRelative dest_relative;
   u32 dest_base;
+  /** RB_COPY_FUNC for DXT3A as 1_1_1_1 resolves. */
+  u32 copy_func;
+  /** RB_COPY_REF for DXT3A as 1_1_1_1 resolves. */
+  u32 copy_ref;
+  /** RB_COPY_MASK for DXT3A as 1_1_1_1 resolves. */
+  u32 copy_mask;
+  /** Width in blocks in bits 0:15, height in blocks in bits 16:31. */
+  u32 copy_size_blocks;
 };
 
 struct REX_GPU_XENOS_API ResolveClearShaderConstants {
@@ -459,6 +481,14 @@ struct REX_GPU_XENOS_API ResolveRequest {
    */
   u32 copy_dest_extent_start;
   u32 copy_dest_extent_length;
+
+  /** DXT3A as 1_1_1_1 copy: exact destination block counts. */
+  u32 copy_width_blocks;
+  u32 copy_height_blocks;
+  /** DXT3A as 1_1_1_1 copy comparison state. */
+  u32 rb_copy_func;
+  u32 rb_copy_ref;
+  u32 rb_copy_mask;
 
   /** The clear shaders always write to a uint4 view of EDRAM. */
   u32 rb_depth_clear;

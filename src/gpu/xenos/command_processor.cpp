@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdio>
 #include <bit>
 #include <algorithm>
 #include <chrono>
@@ -1225,6 +1226,12 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
   u32 initiator = reader->ReadAndSwap<u32>();
   WriteRegister(std::to_underlying(xenos::Register::VGT_EVENT_INITIATOR), initiator & 0x3F);
 
+  {
+    static u32 zpd_events = 0;
+    if (++zpd_events <= 4 || zpd_events % 3000 == 0) {
+      std::fprintf(stderr, "[gpu-zpd] EVENT_WRITE_ZPD #%u\n", zpd_events);
+    }
+  }
   auto fake_sample_count = GetXenosSettings().query_occlusion_fake_sample_count.Get();
   if (fake_sample_count >= 0) {
     auto* sample_counts = GetPhysicalForWrite<DepthSampleCounts>(
@@ -1315,6 +1322,13 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
 
   if (draw_succeeded) {
     auto viz_query = register_file_->Get<xenos::reg::PA_SC_VIZ_QUERY>();
+    if (viz_query.viz_query_ena) {
+      static u32 viz_draws = 0;
+      if (++viz_draws <= 4 || viz_draws % 3000 == 0) {
+        std::fprintf(stderr, "[gpu-viz] VIZ query draw #%u kill=%u\n", viz_draws,
+                     static_cast<u32>(viz_query.kill_pix_post_hi_z));
+      }
+    }
     if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
       bool major_mode_explicit =
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);

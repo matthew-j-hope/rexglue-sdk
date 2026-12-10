@@ -14,7 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -45,6 +48,31 @@ namespace shaders {
 #include "../shaders/vulkan_spirv/guest_output_bilinear_ps.h"
 #include "../shaders/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
+
+namespace {
+std::string CaptureEnvironment(const char* name) {
+#if REX_PLATFORM_WIN32
+  char* value = nullptr;
+  size_t length = 0;
+  if (_dupenv_s(&value, &length, name) == 0 && value) {
+    std::string result(value);
+    free(value);
+    return result;
+  }
+  return {};
+#else
+  const char* value = std::getenv(name);
+  return value ? std::string(value) : std::string();
+#endif
+}
+std::string CapturePrefix() {
+  return CaptureEnvironment("KP_CAPTURE");
+}
+int CaptureInt(const char* name, int fallback) {
+  const std::string value = CaptureEnvironment(name);
+  return value.empty() ? fallback : std::atoi(value.c_str());
+}
+}  // namespace
 
 VulkanPresenter::PaintContext::Submission::~Submission() {
   const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
@@ -760,7 +788,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   swapchain_create_info.imageColorSpace = image_format.colorSpace;
   swapchain_create_info.imageExtent = image_extent;
   swapchain_create_info.imageArrayLayers = 1;
-  swapchain_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  swapchain_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   u32 swapchain_queue_family_indices[2];
   if (queue_family_index_graphics_compute != queue_family_index_present) {
     swapchain_queue_family_indices[0] = queue_family_index_graphics_compute;
@@ -1295,6 +1323,83 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
 
   dfn.vkCmdEndRenderPass(draw_command_buffer);
 
+  // Optional frame capture, enabled by KP_CAPTURE=<prefix>. Writes raw BGRA frames.
+  static const std::string capture_prefix = CapturePrefix();
+  static const int capture_every = CaptureInt("KP_CAPTURE_EVERY", 60);
+  static const int capture_max = CaptureInt("KP_CAPTURE_MAX", 8);
+  static const int capture_start = CaptureInt("KP_CAPTURE_START", 0);
+  static u32 capture_frame = 0;
+  static int capture_written = 0;
+  VkBuffer capture_buffer = VK_NULL_HANDLE;
+  VkDeviceMemory capture_memory = VK_NULL_HANDLE;
+  const u32 capture_width = paint_context_.swapchain_extent.width;
+  const u32 capture_height = paint_context_.swapchain_extent.height;
+  const bool capture_this_frame =
+      !capture_prefix.empty() && capture_written < capture_max && capture_every > 0 && capture_width &&
+      capture_height && swapchain_image_pass_begun &&
+      capture_frame >= static_cast<u32>(capture_start) &&
+      ((capture_frame - static_cast<u32>(capture_start)) % static_cast<u32>(capture_every)) == 0;
+  ++capture_frame;
+  if (capture_this_frame) {
+    std::fprintf(stderr, "[capture] trigger frame %u\n", capture_frame);
+    VkBufferCreateInfo capture_buffer_info{};
+    capture_buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    capture_buffer_info.size = static_cast<VkDeviceSize>(capture_width) * capture_height * 4;
+    capture_buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    capture_buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (dfn.vkCreateBuffer(device, &capture_buffer_info, nullptr, &capture_buffer) == VK_SUCCESS) {
+      VkMemoryRequirements capture_requirements{};
+      dfn.vkGetBufferMemoryRequirements(device, capture_buffer, &capture_requirements);
+      VkMemoryAllocateInfo capture_allocate_info{};
+      capture_allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+      capture_allocate_info.allocationSize = capture_requirements.size;
+      const u32 capture_memory_type_mask = vulkan_device_->GetMemoryTypes().host_visible;
+      u32 capture_memory_type_index = 0;
+      while (capture_memory_type_index < 32 &&
+             !(capture_memory_type_mask & (1u << capture_memory_type_index))) {
+        ++capture_memory_type_index;
+      }
+      capture_allocate_info.memoryTypeIndex = capture_memory_type_index;
+      if (dfn.vkAllocateMemory(device, &capture_allocate_info, nullptr, &capture_memory) ==
+          VK_SUCCESS) {
+        dfn.vkBindBufferMemory(device, capture_buffer, capture_memory, 0);
+        VkImageMemoryBarrier capture_barrier{};
+        capture_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        capture_barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        capture_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        capture_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        capture_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        capture_barrier.image = paint_context_.swapchain_images[swapchain_image_index];
+        capture_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        capture_barrier.subresourceRange.levelCount = 1;
+        capture_barrier.subresourceRange.layerCount = 1;
+        capture_barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        capture_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &capture_barrier);
+        VkBufferImageCopy capture_copy{};
+        capture_copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        capture_copy.imageSubresource.layerCount = 1;
+        capture_copy.imageExtent.width = capture_width;
+        capture_copy.imageExtent.height = capture_height;
+        capture_copy.imageExtent.depth = 1;
+        dfn.vkCmdCopyImageToBuffer(draw_command_buffer,
+                                   paint_context_.swapchain_images[swapchain_image_index],
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, capture_buffer, 1,
+                                   &capture_copy);
+        capture_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        capture_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        capture_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        capture_barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &capture_barrier);
+        std::fprintf(stderr, "[capture] recorded copy\n");
+      }
+    }
+  }
+
   dfn.vkEndCommandBuffer(draw_command_buffer);
 
   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1371,6 +1476,23 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
+  }
+  if (capture_this_frame && capture_buffer != VK_NULL_HANDLE) {
+    std::fprintf(stderr, "[capture] awaiting\n");
+    paint_context_.submission_tracker.AwaitSubmissionCompletion(current_paint_submission_index);
+    std::fprintf(stderr, "[capture] awaited\n");
+    void* capture_data = nullptr;
+    if (dfn.vkMapMemory(device, capture_memory, 0, VK_WHOLE_SIZE, 0, &capture_data) == VK_SUCCESS) {
+      std::ofstream capture_file(
+          capture_prefix + "_" + std::to_string(capture_written) + ".raw", std::ios::binary);
+      capture_file.write(static_cast<const char*>(capture_data),
+                         static_cast<std::streamsize>(capture_width) * capture_height * 4);
+      dfn.vkUnmapMemory(device, capture_memory);
+    }
+    std::fprintf(stderr, "[capture] wrote %d\n", capture_written);
+    dfn.vkDestroyBuffer(device, capture_buffer, nullptr);
+    dfn.vkFreeMemory(device, capture_memory, nullptr);
+    ++capture_written;
   }
   switch (present_result) {
     case VK_SUCCESS:

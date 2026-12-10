@@ -1,8 +1,10 @@
 #include "filesystem/file_system.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <format>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -375,6 +377,23 @@ void FileSystem::Clear() {
 }
 
 Result<Opened> FileSystem::Open(std::string_view path, const OpenOptions& options) {
+  {
+    static std::atomic<u32> open_count{0};
+    if (open_count.fetch_add(1) < 400) {
+      std::fprintf(stderr, "[vfs-all] %.*s\n", static_cast<int>(path.size()), path.data());
+    }
+    std::string text(path);
+    for (char& c : text) {
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+    }
+    if (text.find("world") != std::string::npos || text.find("level") != std::string::npos ||
+        text.find("activity") != std::string::npos || text.find("script") != std::string::npos ||
+        text.find("pack") != std::string::npos) {
+      std::fprintf(stderr, "[vfs] open %.*s\n", static_cast<int>(path.size()), path.data());
+    }
+  }
   return OpenFrom(nullptr, path, options);
 }
 

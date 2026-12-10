@@ -1,6 +1,8 @@
 #include <rex/kernel/export.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 
 #include <rex/ppc/context.h>
 #include <rex/string/text.h>
@@ -15,6 +17,7 @@ void
 #include "export_table_pre.inc"
 #include "xboxkrnl/export_table.inc"
 #include "xbdm/export_table.inc"
+#include "nuiapi/export_table.inc"
 #include "export_table_post.inc"
     ReXExportDeclEnd(::PPCContext& __restrict, u8*);
 }
@@ -54,6 +57,12 @@ constexpr ExportEntry kXBDMExports[] = {
 #include "export_table_post.inc"
 };
 
+constexpr ExportEntry kNuiApiExports[] = {
+#include "export_table_pre.inc"
+#include "nuiapi/export_table.inc"
+#include "export_table_post.inc"
+};
+
 constexpr bool SortedUnique(std::span<const ExportEntry> table) {
   for (size_t i = 1; i < table.size(); ++i) {
     if (table[i - 1].ordinal >= table[i].ordinal) {
@@ -66,6 +75,7 @@ constexpr bool SortedUnique(std::span<const ExportEntry> table) {
 static_assert(SortedUnique(kXboxkrnlExports),
               "xboxkrnl export table is not sorted by unique ordinal");
 static_assert(SortedUnique(kXBDMExports), "XBDM export table is not sorted by unique ordinal");
+static_assert(SortedUnique(kNuiApiExports), "NuiApi export table is not sorted by unique ordinal");
 
 struct ModuleName {
   ExportModule module;
@@ -77,6 +87,7 @@ constexpr ModuleName kModuleNames[] = {
     {ExportModule::kXboxkrnl, "xboxkrnl", "xboxkrnl.exe"},
     {ExportModule::kXAM, "xam", "xam.xex"},
     {ExportModule::kXBDM, "xbdm", "xbdm.xex"},
+    {ExportModule::kNuiApi, "nuiapi", "nuiapi.xex"},
 };
 
 struct NoReturnRow {
@@ -101,6 +112,8 @@ std::span<const ExportEntry> GetExports(ExportModule module) {
       return GetXAMExports();
     case ExportModule::kXBDM:
       return kXBDMExports;
+    case ExportModule::kNuiApi:
+      return kNuiApiExports;
   }
   return {};
 }
@@ -109,6 +122,21 @@ const ExportEntry* FindByOrdinal(ExportModule module, u16 ordinal) {
   const auto table = GetExports(module);
   const auto it = std::ranges::lower_bound(table, ordinal, {}, &ExportEntry::ordinal);
   return it != table.end() && it->ordinal == ordinal ? &*it : nullptr;
+}
+
+const ExportEntry* FindByName(ExportModule module, std::string_view name) {
+  const auto table = GetExports(module);
+  const auto it = std::ranges::find_if(table, [&](const ExportEntry& entry) {
+    return rex::string::utf8_equal_case(entry.name, name);
+  });
+  static std::atomic<u32> lookups{0};
+  const u32 count = lookups.fetch_add(1);
+  if (count < 400) {
+    std::fprintf(stderr, "[export] name module=%d %.*s -> %s\n", static_cast<int>(module),
+                 static_cast<int>(name.size()), name.data(),
+                 it != table.end() ? "found" : "MISSING");
+  }
+  return it != table.end() ? &*it : nullptr;
 }
 
 bool IsNoReturnExport(ExportModule module, u16 ordinal) {

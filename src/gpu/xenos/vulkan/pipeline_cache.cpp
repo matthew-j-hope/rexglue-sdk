@@ -739,7 +739,11 @@ SPIRVShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
 
   if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
     using DepthStencilMode = SPIRVShaderTranslator::Modification::DepthStencilMode;
-    if (render_target_cache_.IsDepthFloat24ConvertedInPixelShader() &&
+    // Host float24 depth is stored in 0...0.5 (GetHostViewport with full_float24_in_0_to_1), which
+    // the viewport applies only to interpolated depth. Depth written by the shader (oDepth, e.g. a
+    // depth restore from a texture) must be remapped by the shader too, or it lands at twice the
+    // value and later GreaterEqual/Equal tests against it fail.
+    if ((render_target_cache_.IsDepthFloat24ConvertedInPixelShader() || shader.IsDepthWritten()) &&
         normalized_depth_control.z_enable &&
         regs.Get<xenos::reg::RB_DEPTH_INFO>().depth_format ==
             xenos::DepthRenderTargetFormat::kD24FS8) {

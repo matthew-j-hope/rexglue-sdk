@@ -86,7 +86,9 @@ X_STATUS ExGetXConfigSetting(u16 category, u16 setting, void* buffer, u16 buffer
           break;
         case 0x000C:
           setting_size = 4;
-          memory::store<be_u32>(value, 0x40);
+          // 0x40 = dashboard initialized; 0x20000000 = Kinect initialized in the retail flags.
+          // The NUI startup path checks the Kinect bit before it starts the sensor pipeline.
+          memory::store<be_u32>(value, 0x20000040);
           break;
         case 0x000E:
           setting_size = 1;

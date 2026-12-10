@@ -9,7 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <unordered_set>
+#include <cstdio>
 #include <algorithm>
+#include <set>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -2385,6 +2388,18 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
               use_pwl_gamma_ramp ? kGammaRampSizePWL : kGammaRampSize256EntryTable;
           void* gamma_ramp_frame_upload =
               reinterpret_cast<u8*>(gamma_ramp_upload_mapping_) + gamma_ramp_upload_offset;
+          {
+            static bool gamma_ramp_logged = false;
+            if (!gamma_ramp_logged && !use_pwl_gamma_ramp) {
+              gamma_ramp_logged = true;
+              const auto* gamma_ramp =
+                  reinterpret_cast<const u32*>(GetGammaRamp256EntryTable());
+              std::fprintf(stderr,
+                           "[gamma] entries 0=%08X 1=%08X 16=%08X 128=%08X 255=%08X\n",
+                           gamma_ramp[0], gamma_ramp[1], gamma_ramp[16], gamma_ramp[128],
+                           gamma_ramp[255]);
+            }
+          }
           if (std::endian::native != std::endian::little && use_pwl_gamma_ramp) {
             // R16G16 expects base then delta, the registers are 32 bit, so swap 16 bits in each 32.
             auto gamma_ramp_pwl_upload =
@@ -3408,6 +3423,9 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type,
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
 }
 
+// Temporary diagnostic: number of draws and resolves still to trace.
+static int g_kp_trace_remaining = 0;
+
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index_count,
                                        IndexBuffer* index_buffer_info, bool major_mode_explicit) {
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -3436,6 +3454,96 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     return IssueCopy();
   }
 
+  // Diagnostic: optionally skip small wide UI quads (the localized LOADING...
+  // overlay) and log their texture dimensions.
+  char log_ui_draws_env[8] = {};
+  if (GetEnvironmentVariableA("KP_LOG_UI_DRAWS", log_ui_draws_env, sizeof(log_ui_draws_env))) {
+    static std::set<u64> logged_ui_draws;
+    for (u32 fetch_index = 0; fetch_index < 4; ++fetch_index) {
+      const xenos::TextureFetch& fetch = regs.GetTextureFetch(fetch_index);
+      if (fetch.type != xenos::FetchConstantType::kTexture) {
+        continue;
+      }
+      u32 w = 0, h = 0, format = 0;
+      bool valid = false;
+      texture_cache_->GetTextureKeyDimsForDiagnostics(fetch, w, h, format, valid);
+      if (!valid || w > 2048 || h > 2048) {
+        continue;
+      }
+      const u64 key = (static_cast<u64>(w) << 40) | (static_cast<u64>(h) << 24) |
+                      (static_cast<u64>(format) << 8) | (static_cast<u64>(fetch_index) << 4) |
+                      (static_cast<u64>(index_count > 15 ? 15 : index_count));
+      if (logged_ui_draws.insert(key).second && logged_ui_draws.size() <= 200) {
+        std::fprintf(stderr, "[uidrawlog] fetch=%u w=%u h=%u format=%u count=%u\n", fetch_index, w,
+                     h, format, index_count);
+      }
+    }
+  }
+  // Historically this skipped every small quad on a 128x128 texture to hide the
+  // "LOADING..." tag. That heuristic also removed the hub character's line-art
+  // body (each stroke is a 1-index draw on a 128x128 page), so it is now
+  // opt-in only, via KP_SKIP_UI.
+  static const bool skip_ui_enabled = [] {
+    char skip_ui_env[8] = {};
+    return GetEnvironmentVariableA("KP_SKIP_UI", skip_ui_env, sizeof(skip_ui_env)) != 0;
+  }();
+  if (skip_ui_enabled) {
+    for (u32 fetch_index = 0; fetch_index < 4; ++fetch_index) {
+      const xenos::TextureFetch& fetch = regs.GetTextureFetch(fetch_index);
+      if (fetch.type != xenos::FetchConstantType::kTexture) {
+        continue;
+      }
+      u32 w = 0, h = 0, format = 0;
+      bool valid = false;
+      texture_cache_->GetTextureKeyDimsForDiagnostics(fetch, w, h, format, valid);
+      if (!valid) {
+        continue;
+      }
+      if (index_count <= 6 && w == 128 && h == 128) {
+        static u64 skip_count = 0;
+        static std::set<u64> skip_kinds;
+        const u64 kind = (static_cast<u64>(format) << 8) | index_count;
+        const bool is_new = skip_kinds.insert(kind).second;
+        ++skip_count;
+        if (is_new || (skip_count % 5000) == 0) {
+          std::fprintf(stderr, "[uiskip] total=%llu format=%u count=%u kinds=%zu\n",
+                       static_cast<unsigned long long>(skip_count), format, index_count,
+                       skip_kinds.size());
+        }
+        return true;
+      }
+    }
+  }
+  char skip_wide_ui_env[8] = {};
+  if (GetEnvironmentVariableA("KP_SKIP_WIDE_UI", skip_wide_ui_env, sizeof(skip_wide_ui_env))) {
+    bool skip = false;
+    for (u32 fetch_index = 0; fetch_index < 4; ++fetch_index) {
+      const xenos::TextureFetch& fetch = regs.GetTextureFetch(fetch_index);
+      if (fetch.type != xenos::FetchConstantType::kTexture) {
+        continue;
+      }
+      u32 w = 0, h = 0, format = 0;
+      bool valid = false;
+      texture_cache_->GetTextureKeyDimsForDiagnostics(fetch, w, h, format, valid);
+      if (!valid) {
+        continue;
+      }
+      if (h <= 256 && w >= 2 * h && (index_count <= 8)) {
+        static int logged = 0;
+        if (logged < 200) {
+          std::fprintf(stderr, "[uidraw] skip fetch=%u w=%u h=%u count=%u\n", fetch_index, w, h,
+                       index_count);
+          ++logged;
+        }
+        skip = true;
+        break;
+      }
+    }
+    if (skip) {
+      return true;
+    }
+  }
+
   bool surface_pitch_is_zero = regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0;
 
   const gpu::vulkan::VulkanDevice::Properties& device_properties =
@@ -3459,8 +3567,84 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   }
 
   bool primitive_polygonal = draw_state::IsPrimitivePolygonal(regs);
-  bool is_rasterization_done =
-      draw_state::IsRasterizationPotentiallyDone(regs, primitive_polygonal);
+  // The bound pixel shader is analyzed first: a draw whose frame buffer export is suppressed is
+  // still rasterized for a pixel shader that writes to memory.
+  auto bound_pixel_shader = static_cast<VulkanShader*>(GetActivePixelShader());
+  if (bound_pixel_shader) {
+    pipeline_cache_->AnalyzeShaderUCode(*bound_pixel_shader);
+  }
+  bool memexport_used_bound_pixel = bound_pixel_shader &&
+                                    bound_pixel_shader->GetMemExportEMWritten() != 0 &&
+                                    device_properties.fragmentStoresAndAtomics &&
+                                    edram_mode == xenos::EDRAMMode::kColorDepth;
+  bool is_rasterization_done = draw_state::IsRasterizationPotentiallyDone(
+      regs, primitive_polygonal, memexport_used_bound_pixel);
+  {
+    if (g_kp_trace_remaining > 0) {
+      --g_kp_trace_remaining;
+      std::fprintf(stderr,
+                   "[trace] DRAW ps=%016llX vs=%016llX edram=%u raster=%d surface=%08X "
+                   "color0=%08X color1=%08X depth=%08X mask=%08X depthctl=%08X blend0=%08X "
+                   "colorctl=%08X sc=%08X idx=%u prim=%u"
+                   " stencilref=%08X"
+                   " tf %08X/%08X %08X/%08X %08X/%08X %08X/%08X\n",
+                   static_cast<unsigned long long>(
+                       bound_pixel_shader ? bound_pixel_shader->GetUcodeDataHash() : 0),
+                   static_cast<unsigned long long>(vertex_shader->GetUcodeDataHash()),
+                   static_cast<u32>(edram_mode), is_rasterization_done,
+                   register_file_->values[std::to_underlying(xenos::Register::RB_SURFACE_INFO)], register_file_->values[std::to_underlying(xenos::Register::RB_COLOR_INFO)],
+                   register_file_->values[std::to_underlying(xenos::Register::RB_COLOR1_INFO)], register_file_->values[std::to_underlying(xenos::Register::RB_DEPTH_INFO)],
+                   register_file_->values[std::to_underlying(xenos::Register::RB_COLOR_MASK)], register_file_->values[std::to_underlying(xenos::Register::RB_DEPTHCONTROL)],
+                   register_file_->values[std::to_underlying(xenos::Register::RB_BLENDCONTROL0)], register_file_->values[std::to_underlying(xenos::Register::RB_COLORCONTROL)],
+                   register_file_->values[std::to_underlying(xenos::Register::PA_SC_WINDOW_SCISSOR_BR)], index_count, static_cast<u32>(prim_type),
+                   register_file_->values[std::to_underlying(xenos::Register::RB_STENCILREFMASK)],
+                   register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 1], register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 2],
+                   register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 7], register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 8],
+                   register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 13], register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 14],
+                   register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 19], register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + 20]);
+    }
+    // Temporary diagnostic: draws into a k_32_FLOAT color target.
+    auto color_info = regs.Get<xenos::reg::RB_COLOR_INFO>();
+    if (static_cast<u32>(color_info.color_format) == 14 &&
+        edram_mode == xenos::EDRAMMode::kColorDepth) {
+      static std::unordered_set<u64> f32_logged;
+      u64 key = (bound_pixel_shader ? bound_pixel_shader->GetUcodeDataHash() : 0) ^
+                (u64(color_info.value) << 1) ^ (u64(register_file_->values[std::to_underlying(xenos::Register::RB_COLOR_MASK)]) << 40);
+      if (f32_logged.size() < 40 && f32_logged.insert(key).second) {
+        std::fprintf(stderr,
+                     "[gpu-f32] draw info=%08X ps=%016llX vs=%016llX raster=%d mask=%08X "
+                     "depthctl=%08X blend0=%08X modecontrol=%08X sc_window=%08X idx=%u prim=%u "
+                     "colorctl=%08X\n",
+                     color_info.value,
+                     static_cast<unsigned long long>(
+                         bound_pixel_shader ? bound_pixel_shader->GetUcodeDataHash() : 0),
+                     static_cast<unsigned long long>(vertex_shader->GetUcodeDataHash()),
+                     is_rasterization_done, register_file_->values[std::to_underlying(xenos::Register::RB_COLOR_MASK)],
+                     register_file_->values[std::to_underlying(xenos::Register::RB_DEPTHCONTROL)], register_file_->values[std::to_underlying(xenos::Register::RB_BLENDCONTROL0)],
+                     register_file_->values[std::to_underlying(xenos::Register::RB_MODECONTROL)], register_file_->values[std::to_underlying(xenos::Register::PA_SC_WINDOW_SCISSOR_BR)],
+                     index_count, static_cast<u32>(prim_type), register_file_->values[std::to_underlying(xenos::Register::RB_COLORCONTROL)]);
+        for (u32 tf = 0; tf < 3; ++tf) {
+          const u32* fc = &register_file_->values[std::to_underlying(
+              xenos::Register::SHADER_CONSTANT_FETCH_00_0) + tf * 6];
+          std::fprintf(stderr, "[gpu-f32]   tf%u %08X %08X %08X %08X %08X %08X\n", tf, fc[0], fc[1],
+                       fc[2], fc[3], fc[4], fc[5]);
+        }
+      }
+    }
+  }
+  if (draw_state::IsFrameBufferExportSuppressed(regs)) {
+    static u32 multipass_logged = 0;
+    if (multipass_logged < 24) {
+      ++multipass_logged;
+      std::fprintf(stderr,
+                   "[gpu-mp] multipass draw: edram_mode=%u ps=%d ps_memexport=%d vs_memexport=%d "
+                   "raster=%d pitch=%u\n",
+                   static_cast<u32>(edram_mode), bound_pixel_shader != nullptr,
+                   bound_pixel_shader ? bound_pixel_shader->GetMemExportEMWritten() != 0 : 0,
+                   memexport_used_vertex, is_rasterization_done,
+                   regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch);
+    }
+  }
   if (surface_pitch_is_zero && is_rasterization_done) {
     return true;
   }
@@ -3468,9 +3652,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   if (is_rasterization_done) {
     // The pixel shader is used only in kColorDepth mode, see xenos::EDRAMMode.
     if (edram_mode == xenos::EDRAMMode::kColorDepth) {
-      pixel_shader = static_cast<VulkanShader*>(GetActivePixelShader());
+      pixel_shader = bound_pixel_shader;
       if (pixel_shader) {
-        pipeline_cache_->AnalyzeShaderUCode(*pixel_shader);
         if (!draw_state::IsPixelShaderNeededWithRasterization(*pixel_shader, regs)) {
           pixel_shader = nullptr;
         }
@@ -3776,6 +3959,41 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     }
   }
 
+  {
+    static std::set<std::pair<u64, u32>> kp_memx_seen;
+    const u64 kp_ps = bound_pixel_shader ? bound_pixel_shader->GetUcodeDataHash() : 0;
+    for (const draw_state::MemExportRange& r : memexport_ranges_) {
+      if (kp_memx_seen.insert({kp_ps ^ vertex_shader->GetUcodeDataHash(), r.base_address_dwords}).second) {
+        std::fprintf(stderr, "[memx] ps=%016llX vs=%016llX base=%08X size=%u\n",
+                     static_cast<unsigned long long>(kp_ps),
+                     static_cast<unsigned long long>(vertex_shader->GetUcodeDataHash()),
+                     r.base_address_dwords << 2, r.size_bytes);
+      }
+    }
+    {
+      static std::set<u32> kp_c0seen;
+      if (kp_ps == 0x5502E77EAE44F1A6ull || kp_ps == 0x4FA9AC12B9651CBFull) {
+        const u32 v0 = register_file_->values[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) + 256 * 4];
+        if (kp_c0seen.insert(v0 ^ static_cast<u32>(kp_ps)).second) std::fprintf(stderr, "[memxc0] ps=%08X c0.x=%08X\n", static_cast<u32>(kp_ps >> 32), v0);
+      }
+      static int kp_cdump = 0;
+      if ((kp_ps == 0x5502E77EAE44F1A6ull || kp_ps == 0x4FA9AC12B9651CBFull) && kp_cdump < 4 && ++kp_cdump) {
+        const u32 cbase = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
+        for (u32 c : {256u, 257u, 258u, 259u, 260u, 261u, 262u, 263u, 264u, 265u, 508u, 509u, 510u, 511u}) {
+          std::fprintf(stderr, "[memxc] ps=%08X c%u =", static_cast<u32>(kp_ps >> 32), c - 256);
+          for (u32 k = 0; k < 4; ++k) {
+            const u32 v = register_file_->values[cbase + c * 4 + k];
+            float f; std::memcpy(&f, &v, 4);
+            std::fprintf(stderr, " %08X(%g)", v, f);
+          }
+          std::fprintf(stderr, "\n");
+        }
+      }
+    }
+    if (memexport_writes_possible && memexport_ranges_.empty()) {
+      std::fprintf(stderr, "[memx] unresolved ps=%016llX\n", static_cast<unsigned long long>(kp_ps));
+    }
+  }
   u32 memexport_extent_start = UINT32_MAX, memexport_extent_end = 0;
   for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
     u32 memexport_range_base_bytes = memexport_range.base_address_dwords << 2;
@@ -4118,6 +4336,36 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) 
 }
 
 bool VulkanCommandProcessor::IssueCopy() {
+  {
+    u32 dest_base = register_file_->values[std::to_underlying(xenos::Register::RB_COPY_DEST_BASE)];
+    static u32 frame_starts = 0;
+    if (dest_base == 0x11320000 && (frame_starts % 100) == 50) {
+      if (const u8* before = GetPhysicalForWrite(physical_memory_, dest_base, 16384)) {
+        u32 nz = 0;
+        for (u32 i = 0; i < 16384; ++i) nz += before[i] != 0;
+        std::fprintf(stderr, "[pre-resolve] 11320000 #%u guest non-zero bytes %u\n", frame_starts, nz);
+      }
+    }
+    if (dest_base == 0x11320000 && ++frame_starts == 999999) {
+      g_kp_trace_remaining = 2500;
+    }
+    if (g_kp_trace_remaining > 0) {
+      --g_kp_trace_remaining;
+      u32 copy_control = register_file_->values[std::to_underlying(xenos::Register::RB_COPY_CONTROL)];
+      u32 src = copy_control & 7;
+      std::fprintf(stderr,
+                   "[trace] RESOLVE dest=%08X control=%08X dest_info=%08X pitch=%08X "
+                   "func=%08X ref=%08X mask=%08X surface=%08X color%u=%08X depth=%08X "
+                   "window_offset=%08X\n",
+                   dest_base, copy_control, register_file_->values[std::to_underlying(xenos::Register::RB_COPY_DEST_INFO)], register_file_->values[std::to_underlying(xenos::Register::RB_COPY_DEST_PITCH)],
+                   register_file_->values[std::to_underlying(xenos::Register::RB_COPY_FUNC)], register_file_->values[std::to_underlying(xenos::Register::RB_COPY_REF)], register_file_->values[std::to_underlying(xenos::Register::RB_COPY_MASK)],
+                   register_file_->values[std::to_underlying(xenos::Register::RB_SURFACE_INFO)], src,
+                   src < 4 ? register_file_->values[std::to_underlying(
+                                 xenos::reg::RB_COLOR_INFO::kRTRegisterIndices[src])]
+                           : 0u,
+                   register_file_->values[std::to_underlying(xenos::Register::RB_DEPTH_INFO)], register_file_->values[std::to_underlying(xenos::Register::PA_SC_WINDOW_OFFSET)]);
+    }
+  }
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -4154,6 +4402,35 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
 
   if (!GetPhysicalForWrite(physical_memory_, written_address, written_length)) {
     return true;
+  }
+
+  {
+    // Temporary diagnostic: each distinct resolve destination once.
+    static std::mutex resolve_log_mutex;
+    static std::vector<u32> resolve_logged;
+    std::lock_guard<std::mutex> lock(resolve_log_mutex);
+    if (resolve_logged.size() < 64 &&
+        std::find(resolve_logged.begin(), resolve_logged.end(), written_address) ==
+            resolve_logged.end()) {
+      resolve_logged.push_back(written_address);
+      auto copy_control = register_file_->Get<xenos::reg::RB_COPY_CONTROL>();
+      auto dest_info = register_file_->Get<xenos::reg::RB_COPY_DEST_INFO>();
+      auto dest_pitch = register_file_->Get<xenos::reg::RB_COPY_DEST_PITCH>();
+      u32 src = static_cast<u32>(copy_control.copy_src_select);
+      u32 color_info =
+          src < 4 ? register_file_->values[std::to_underlying(
+                        xenos::reg::RB_COLOR_INFO::kRTRegisterIndices[src])]
+                  : register_file_->values[std::to_underlying(xenos::Register::RB_DEPTH_INFO)];
+      std::fprintf(stderr,
+                   "[gpu-resolve] dest=%08X len=%u cmd=%u fmt=%u pitch=%u height=%u src=%u "
+                   "src_info=%08X dest_info=%08X copy_control=%08X\n",
+                   written_address, written_length,
+                   static_cast<u32>(copy_control.copy_command),
+                   static_cast<u32>(dest_info.copy_dest_format),
+                   static_cast<u32>(dest_pitch.copy_dest_pitch),
+                   static_cast<u32>(dest_pitch.copy_dest_height), src, color_info,
+                   dest_info.value, copy_control.value);
+    }
   }
 
   ReadbackResolveMode readback_mode =
@@ -4420,6 +4697,51 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
     u8* destination = GetPhysicalForWrite(physical_memory_, written_address, written_length);
     if (destination) {
       std::memcpy(destination, readback.mapped_data[read_index], written_length);
+      {
+        // Temporary diagnostic: dump each destination's 600th resolve to C:\dev\rdump.
+        static std::mutex dump_mutex;
+        static std::unordered_map<u32, u32> dump_counts;
+        std::lock_guard<std::mutex> lock(dump_mutex);
+        if ((++dump_counts[written_address] % 400) == 0) {
+          auto dest_info = register_file_->Get<xenos::reg::RB_COPY_DEST_INFO>();
+          auto dest_pitch = register_file_->Get<xenos::reg::RB_COPY_DEST_PITCH>();
+          char path[128];
+          std::snprintf(path, sizeof(path), "C:/dev/rdump/%08X_c%u_f%u_p%u_h%u_n%u.bin",
+                        written_address,
+                        static_cast<u32>(
+                            register_file_->Get<xenos::reg::RB_COPY_CONTROL>().copy_command),
+                        static_cast<u32>(dest_info.copy_dest_format),
+                        static_cast<u32>(dest_pitch.copy_dest_pitch),
+                        static_cast<u32>(dest_pitch.copy_dest_height),
+                        dump_counts[written_address]);
+          FILE* f = nullptr;
+          if (fopen_s(&f, path, "wb") == 0 && f) {
+            std::fwrite(destination, 1, written_length, f);
+            std::fclose(f);
+          }
+        }
+      }
+      // Temporary diagnostic: set bits in one-bit (copy command 2) masks, every 300th resolve.
+      if (register_file_->Get<xenos::reg::RB_COPY_CONTROL>().copy_command ==
+          xenos::CopyCommand::kConvertTo1111) {
+        static std::mutex mask_log_mutex;
+        static std::unordered_map<u32, u32> mask_counts;
+        std::lock_guard<std::mutex> lock(mask_log_mutex);
+        u32& count = mask_counts[written_address];
+        if (count++ % 300 == 0) {
+          u32 bits[4] = {};
+          for (u32 i = 0; i < written_length; ++i) {
+            u8 b = destination[i];
+            for (u32 j = 0; j < 8; ++j) {
+              if (b & (1u << j)) {
+                ++bits[j & 3];
+              }
+            }
+          }
+          std::fprintf(stderr, "[gpu-mask] dest=%08X #%u set bits per plane %u %u %u %u\n",
+                       written_address, count, bits[0], bits[1], bits[2], bits[3]);
+        }
+      }
     }
   }
 

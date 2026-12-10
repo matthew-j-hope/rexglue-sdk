@@ -439,6 +439,14 @@ u32 XamShowSigninUI_entry([[maybe_unused]] u32 unk, [[maybe_unused]] u32 unk_mas
   return kernel::X_ERROR_SUCCESS;
 }
 
+u32 XamShowNuiSigninUI_entry([[maybe_unused]] u32 unk, [[maybe_unused]] u32 unk_mask) {
+  // The Kinect sign-in UI has no host dialog. Complete it immediately the same way the
+  // controller sign-in UI does, so the title's startup path is not left waiting.
+  CurrentTitle().notifier.BroadcastNotification(0x0000000A, 1);
+  CurrentTitle().notifier.BroadcastNotification(0x00000009, 0);
+  return kernel::X_ERROR_SUCCESS;
+}
+
 struct X_ACHIEVEMENT_UNLOCK_TIME {
   be_u32 unk_0;
   be_u32 unk_4;
@@ -799,6 +807,7 @@ REX_XAM_BODY(__imp__XamUserIsOnlineEnabled, rex::xam::XamUserIsOnlineEnabled_ent
 REX_XAM_BODY(__imp__XamUserGetMembershipTier, rex::xam::XamUserGetMembershipTier_entry)
 REX_XAM_BODY(__imp__XamUserAreUsersFriends, rex::xam::XamUserAreUsersFriends_entry)
 REX_XAM_BODY(__imp__XamShowSigninUI, rex::xam::XamShowSigninUI_entry)
+REX_XAM_BODY(__imp__XamShowNuiSigninUI, rex::xam::XamShowNuiSigninUI_entry)
 REX_XAM_BODY(__imp__XamUserCreateAchievementEnumerator,
              rex::xam::XamUserCreateAchievementEnumerator_entry)
 REX_XAM_BODY(__imp__XamUserCreateStatsEnumerator, rex::xam::XamUserCreateStatsEnumerator_entry)

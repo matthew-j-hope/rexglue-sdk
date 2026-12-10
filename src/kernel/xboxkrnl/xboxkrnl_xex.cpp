@@ -22,6 +22,8 @@
 #include <rex/kernel/types/status.h>
 #include "kernel/stub_log.h"
 #include "kernel/title_state.h"
+#include <cstdio>
+
 #include "kernel/kernel.h"
 #include <rex/kernel/types/xex.h>
 #include <rex/kernel/object/object_table.h>
@@ -60,6 +62,9 @@ u32 XexGetModuleHandle_entry(MappedString module_name, MappedU32 hmodule_ptr) {
   }
 
   auto module = kernel::GetCurrent().GetObjectTable().Get<ModuleObject>(module_handle);
+  std::fprintf(stderr, "[xex] XexGetModuleHandle('%s') -> %s\n",
+               module_name ? std::string(module_name.GetValue()).c_str() : "<exe>",
+               module ? module->name.c_str() : "not found");
   if (!module) {
     *hmodule_ptr = 0;
     return X_ERROR_NOT_FOUND;
@@ -93,6 +98,8 @@ u32 XexGetModuleSection_entry(MappedVoid hmodule, MappedString name, MappedU32 d
 
 u32 XexLoadImage_entry(MappedString module_name, [[maybe_unused]] u32 module_flags,
                        [[maybe_unused]] u32 min_version, MappedU32 hmodule_ptr) {
+  std::fprintf(stderr, "[xex] XexLoadImage('%s')\n",
+               module_name ? std::string(module_name.GetValue()).c_str() : "");
   X_STATUS result = X_STATUS_UNSUCCESSFUL;
 
   auto& runtime = kernel::GetCurrent();
@@ -161,6 +168,17 @@ u32 XexUnloadImageAndExitThread_entry(MappedVoid hmodule, u32 exit_code) {
 u32 XexGetProcedureAddress_entry(MappedVoid hmodule, u32 ordinal, MappedU32 out_function_ptr) {
   REX_ASSERT(ordinal != 0);
 
+  const bool trace_is_string_name = (ordinal & 0xFFFF0000) != 0;
+  if (trace_is_string_name) {
+    std::fprintf(stderr, "[xex] XexGetProcedureAddress(hmodule=0x%08X, name='%s')\n",
+                 hmodule.GetGuestAddress(),
+                 reinterpret_cast<const char*>(
+                     kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(ordinal)));
+  } else {
+    std::fprintf(stderr, "[xex] XexGetProcedureAddress(hmodule=0x%08X, ordinal=0x%04X)\n",
+                 hmodule.GetGuestAddress(), ordinal);
+  }
+
   u32 caller_address = 0;
   auto* thread = KernelThread::GetCallingThread();
   if (thread && thread->GetThreadState() && thread->GetThreadState()->GetContext()) {
@@ -183,7 +201,9 @@ u32 XexGetProcedureAddress_entry(MappedVoid hmodule, u32 ordinal, MappedU32 out_
   if (module) {
     u32 ptr;
     if (is_string_name) {
-      ptr = module->GetExportAddress(string_name);
+      ptr = module->GetExportAddress(string_name, caller_address);
+      std::fprintf(stderr, "[xex] name lookup '%s' in '%s' -> 0x%08X\n", string_name,
+                   module->name.c_str(), ptr);
     } else {
       ptr = module->GetExportAddress(kernel::GetCurrent(), ordinal, caller_address);
     }
@@ -210,6 +230,14 @@ u32 XexGetProcedureAddress_entry(MappedVoid hmodule, u32 ordinal, MappedU32 out_
 
 void ExRegisterTitleTerminateNotification_entry(GuestPtrT<X_EX_TITLE_TERMINATE_REGISTRATION> reg,
                                                 u32 create) {
+  if (reg) {
+    std::fprintf(stderr,
+                 "[term] ExRegisterTitleTerminateNotification(%s) reg=0x%08X routine=0x%08X "
+                 "priority=%d\n",
+                 create ? "create" : "remove", reg.GetGuestAddress(),
+                 static_cast<u32>(reg->notification_routine),
+                 static_cast<i32>(static_cast<u32>(reg->priority)));
+  }
   if (create) {
     kernel::GetCurrentState().RegisterTitleTerminateNotification(reg.GetGuestAddress());
   } else {
@@ -267,7 +295,3 @@ REX_EXPORT_STUB(__imp__XexTitleHashOpen);
 REX_EXPORT_STUB(__imp__XexReserveCodeBuffer);
 REX_EXPORT_STUB(__imp__XexCommitCodeBuffer);
 REX_EXPORT_STUB(__imp__XexRegisterUsermodeModule);
-REX_EXPORT_STUB(__imp__LDICreateDecompression);
-REX_EXPORT_STUB(__imp__LDIDecompress);
-REX_EXPORT_STUB(__imp__LDIDestroyDecompression);
-REX_EXPORT_STUB(__imp__LDIResetDecompression);

@@ -171,7 +171,10 @@ GuestTextureLayout GetGuestTextureLayout(xenos::DataDimension dimension,
     REX_ASSERT(!is_tiled);
     // GetPackedMipOffset may pack along Y when width > height.
     REX_ASSERT(!has_packed_levels);
-    height_texels = 1;
+    // Wide 1D textures mapped to 2D carry their row count in height_texels.
+    if (height_texels <= 1) {
+      height_texels = 1;
+    }
   }
   u32 depth = dimension == xenos::DataDimension::k3D ? depth_or_array_size : 1;
   switch (dimension) {

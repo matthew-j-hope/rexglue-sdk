@@ -8,8 +8,12 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <cstring>
+
 #include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
+#include <rex/kernel/title_runtime.h>
+#include "kernel/kernel.h"
 
 REX_EXPORT_STUB(__imp__CancelWaitableTimer);
 REX_EXPORT_STUB(__imp__ControlPackGetCursorPosition);
@@ -763,7 +767,11 @@ REX_EXPORT_STUB(__imp__XamWebInstrumentationSetUserVarNoEscape);
 REX_EXPORT_STUB(__imp__XamWriteBiometricData);
 REX_EXPORT_STUB(__imp__XamWriteGamerTileEx);
 REX_EXPORT_STUB(__imp__XamWriteTile);
-REX_EXPORT_STUB(__imp__XamXStudioRequest);
+// XamXStudioRequest(request, out) forwards to xstudio.xex, which is not present. Fail the
+// request like Xenia does; a plain stub would leave the request id in r3 and read as success.
+extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(__imp__XamXStudioRequest) {
+  ctx.r3.u64 = 0x80004005u;  // X_E_FAIL
+}
 REX_EXPORT_STUB(__imp__XamXgiBlobTrackerSetMockInfo);
 REX_EXPORT_STUB(__imp__XamXlfsInitializeUploadQueue);
 REX_EXPORT_STUB(__imp__XamXlfsInitializeUploadQueueWithTestHooks);
@@ -1258,21 +1266,13 @@ REX_EXPORT_STUB(__imp__XamKinectGetHardwareType);
 REX_EXPORT_STUB(__imp__XamNatalDeviceAudioCalibrate);
 REX_EXPORT_STUB(__imp__XamNuiCameraAdjustTilt);
 REX_EXPORT_STUB(__imp__XamNuiCameraElevationAutoTilt);
-REX_EXPORT_STUB(__imp__XamNuiCameraElevationGetAngle);
 REX_EXPORT_STUB(__imp__XamNuiCameraElevationReverseAutoTilt);
-REX_EXPORT_STUB(__imp__XamNuiCameraElevationSetAngle);
 REX_EXPORT_STUB(__imp__XamNuiCameraElevationSetCallback);
-REX_EXPORT_STUB(__imp__XamNuiCameraElevationStopMovement);
 REX_EXPORT_STUB(__imp__XamNuiCameraGetTiltControllerType);
-REX_EXPORT_STUB(__imp__XamNuiCameraRememberFloor);
 REX_EXPORT_STUB(__imp__XamNuiCameraSetFlags);
-REX_EXPORT_STUB(__imp__XamNuiCameraTiltGetStatus);
-REX_EXPORT_STUB(__imp__XamNuiCameraTiltReportStatus);
-REX_EXPORT_STUB(__imp__XamNuiCameraTiltSetCallback);
 REX_EXPORT_STUB(__imp__XamNuiEnableChatMic);
 REX_EXPORT_STUB(__imp__XamNuiGetCameraIntrinsics);
 REX_EXPORT_STUB(__imp__XamNuiGetDepthCalibration);
-REX_EXPORT_STUB(__imp__XamNuiGetDeviceSerialNumber);
 REX_EXPORT_STUB(__imp__XamNuiGetFanRate);
 REX_EXPORT_STUB(__imp__XamNuiGetLoadedDepthCalibration);
 REX_EXPORT_STUB(__imp__XamNuiGetSupportString);
@@ -1292,7 +1292,6 @@ REX_EXPORT_STUB(__imp__XamNuiIdentityGetColorTexture);
 REX_EXPORT_STUB(__imp__XamNuiIdentityGetEnrollmentInfo);
 REX_EXPORT_STUB(__imp__XamNuiIdentityGetQualityFlags);
 REX_EXPORT_STUB(__imp__XamNuiIdentityGetQualityFlagsMessage);
-REX_EXPORT_STUB(__imp__XamNuiIdentityGetSessionId);
 REX_EXPORT_STUB(__imp__XamNuiIdentityIdentifyWithBiometric);
 REX_EXPORT_STUB(__imp__XamNuiIdentityUnenroll);
 REX_EXPORT_STUB(__imp__XamNuiIsChatMicEnabled);
@@ -1428,7 +1427,7 @@ REX_EXPORT_STUB(__imp__XamShowNuiMarketplaceUI);
 REX_EXPORT_STUB(__imp__XamShowNuiMessageBoxUI);
 REX_EXPORT_STUB(__imp__XamShowNuiMessagesUI);
 REX_EXPORT_STUB(__imp__XamShowNuiPartyUI);
-REX_EXPORT_STUB(__imp__XamShowNuiSigninUI);
+
 REX_EXPORT_STUB(__imp__XamShowNuiVideoRichPresenceUI);
 REX_EXPORT_STUB(__imp__XamShowOptionalMediaUpdateRequiredUI);
 REX_EXPORT_STUB(__imp__XamShowOptionalMediaUpdateRequiredUIEx);
@@ -1501,8 +1500,6 @@ REX_EXPORT_STUB(__imp__XamUserLogonEx);
 REX_EXPORT_STUB(__imp__XamUserLookupDevice);
 REX_EXPORT_STUB(__imp__XamUserNuiBind);
 REX_EXPORT_STUB(__imp__XamUserNuiEnableBiometric);
-REX_EXPORT_STUB(__imp__XamUserNuiGetEnrollmentIndex);
-REX_EXPORT_STUB(__imp__XamUserNuiGetUserIndex);
 REX_EXPORT_STUB(__imp__XamUserNuiGetUserIndexForBind);
 REX_EXPORT_STUB(__imp__XamUserNuiGetUserIndexForSignin);
 REX_EXPORT_STUB(__imp__XamUserNuiIsBiometricEnabled);
@@ -1529,13 +1526,15 @@ REX_EXPORT_STUB(__imp__XamVoiceDisableMicArray);
 REX_EXPORT_STUB(__imp__XamVoiceGetBatteryStatus);
 REX_EXPORT_STUB(__imp__XamVoiceGetDirectionalData);
 REX_EXPORT_STUB(__imp__XamVoiceGetMicArrayAudio);
-REX_EXPORT_STUB(__imp__XamVoiceGetMicArrayAudioEx);
+// XamVoiceGetMicArrayAudioEx, XamVoiceGetMicArrayStatus and XamVoiceGetMicArrayUnderrunStatus
+// are in xboxkrnl/xboxkrnl_nui_mic.cpp (the Kinect microphone array).
+
+extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(__imp__XamVoiceSetMicArrayIdleUsers) {
+  ctx.r3.u64 = 0;
+}
 REX_EXPORT_STUB(__imp__XamVoiceGetMicArrayFilenameDesc);
-REX_EXPORT_STUB(__imp__XamVoiceGetMicArrayStatus);
-REX_EXPORT_STUB(__imp__XamVoiceGetMicArrayUnderrunStatus);
 REX_EXPORT_STUB(__imp__XamVoiceMuteMicArray);
 REX_EXPORT_STUB(__imp__XamVoiceRecordUserPrivileges);
 REX_EXPORT_STUB(__imp__XamVoiceSetAudioCaptureRoutine);
 REX_EXPORT_STUB(__imp__XamVoiceSetMicArrayBeamAngle);
-REX_EXPORT_STUB(__imp__XamVoiceSetMicArrayIdleUsers);
 REX_EXPORT_STUB(__imp__XamVoiceSubmitPacket);

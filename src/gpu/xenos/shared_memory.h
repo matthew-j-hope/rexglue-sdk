@@ -116,6 +116,11 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    */
   bool IsRangeValid(const ScopeGuard& lock, u32 start, u32 length) const;
 
+  /** Diagnostic helper: writes guest physical memory through the memory interface. */
+  bool WritePhysical(u32 address, std::span<const std::byte> data) {
+    return physical_memory_.CopyToPhysical(address, data).has_value();
+  }
+
  protected:
   SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch);
   /** Implementations call it from their initialization. */

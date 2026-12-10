@@ -1,3 +1,7 @@
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <cstdlib>
 #include "hid/input_system.h"
 
 #include <algorithm>
@@ -389,6 +393,33 @@ void InputSystem::Stop() {
   state.started = false;
 }
 
+namespace {
+
+// Injects a virtual pad button for menu testing.
+void ApplyForcedPadButton(u16& buttons) {
+  char env[16] = {};
+  if (!GetEnvironmentVariableA("KP_PRESS_BUTTON", env, sizeof(env))) {
+    return;
+  }
+  const u32 button = static_cast<u32>(std::strtoul(env, nullptr, 0));
+  static u32 calls = 0;
+  ++calls;
+  if (calls == 1 || calls == 301) {
+    std::fprintf(stderr, "[forcepad] GetState read %u button=0x%04X\n", calls, button);
+    std::fflush(stderr);
+  }
+  if (calls > 300 && (calls % 90) < 6) {
+    buttons = static_cast<u16>(buttons | static_cast<u16>(button));
+    static u32 presses = 0;
+    if (presses++ < 3) {
+      std::fprintf(stderr, "[forcepad] pressed 0x%04X\n", button);
+      std::fflush(stderr);
+    }
+  }
+}
+
+}  // namespace
+
 Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
   State& state = *state_;
   std::vector<ConnectionEvent> events;
@@ -401,6 +432,9 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
     }
   }
   state.Fire(events);
+  if (result) {
+    ApplyForcedPadButton(result->state.buttons);
+  }
   return result;
 }
 

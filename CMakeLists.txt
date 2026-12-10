@@ -52,11 +52,7 @@ option(REXGLUE_ENABLE_TRACY "Enable Tracy profiler integration" ON)
 option(REXGLUE_ENABLE_PERF_COUNTERS "Enable lightweight perf counter registry and overlay" ON)
 option(REXGLUE_VERIFY_HEADERS "Create the CMake targets that compile each public header alone" OFF)
 
-if (WIN32)
-  set(REXGLUE_GPU_D3D12 ON)
-else ()
-  set(REXGLUE_GPU_D3D12 OFF)
-endif ()
+set(REXGLUE_GPU_D3D12 OFF)
 
 # Root of the SDK source tree
 set(REXGLUE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")

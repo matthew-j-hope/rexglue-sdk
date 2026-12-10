@@ -37,6 +37,7 @@
 #include <windows.h>
 #endif
 
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <format>
@@ -271,6 +272,8 @@ u32 XamLoaderGetLaunchData_entry(MappedVoid buffer_ptr, u32 buffer_size) {
 }
 
 void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
+  std::fprintf(stderr, "[loader] XamLoaderLaunchTitle('%s', flags=0x%X)\n",
+               raw_name_ptr ? std::string(raw_name_ptr.GetValue()).c_str() : "", flags);
   {
     auto& loader_data = CurrentXAM().GetLoaderState();
     loader_data.launch_flags = flags;
@@ -298,6 +301,7 @@ void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
 }
 
 void XamLoaderTerminateTitle_entry() {
+  std::fprintf(stderr, "[loader] XamLoaderTerminateTitle\n");
   // This function does not return.
   CurrentTitle().exit.TerminateTitle();
 }

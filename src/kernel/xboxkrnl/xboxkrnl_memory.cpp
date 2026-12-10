@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdio>
 #include <bit>
 #include <cstring>
 
@@ -415,6 +416,7 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   if (!base_address) {
     return 0;
   }
+  std::fprintf(stderr, "[physalloc] %08X size=%08X align=%08X prot=%08X\n", base_address, region_size, alignment, protect_bits);
   REXKRNL_TRACE(
       "MmAllocatePhysicalMemoryEx -> "
       "addr={:#x}",

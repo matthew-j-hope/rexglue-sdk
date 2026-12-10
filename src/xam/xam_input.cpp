@@ -10,6 +10,11 @@
  */
 
 #include <rex/ppc/hook.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <cstdlib>
 #include <rex/hid/input_system.h>
 #include <rex/xam/input.h>
 #include "xam/xam_ui.h"
@@ -73,7 +78,18 @@ u32 XamInputGetCapabilities_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_C
     return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
   }
   auto result = input->GetCapabilities(actual_user_index);
+  char forced_caps_env[16] = {};
+  const bool force_caps =
+      GetEnvironmentVariableA("KP_PRESS_BUTTON", forced_caps_env, sizeof(forced_caps_env)) != 0;
   if (!result) {
+    if (force_caps) {
+      X_INPUT_CAPABILITIES* out = caps;
+      *out = {};
+      out->type = rex::xam::kXInputDevTypeGamepad;
+      out->sub_type = rex::xam::kXInputDevSubtypeGamepad;
+      out->gamepad.buttons = static_cast<u16>(0xFFFF);
+      return kernel::X_ERROR_SUCCESS;
+    }
     return ToInputResult(result.error());
   }
   X_INPUT_CAPABILITIES* out = caps;
@@ -98,13 +114,49 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
     return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
   }
   auto result = input->GetCapabilities(actual_user_index);
+  char forced_caps_env[16] = {};
+  const bool force_caps =
+      GetEnvironmentVariableA("KP_PRESS_BUTTON", forced_caps_env, sizeof(forced_caps_env)) != 0;
   if (!result) {
+    if (force_caps) {
+      X_INPUT_CAPABILITIES* out = caps;
+      *out = {};
+      out->type = rex::xam::kXInputDevTypeGamepad;
+      out->sub_type = rex::xam::kXInputDevSubtypeGamepad;
+      out->gamepad.buttons = static_cast<u16>(0xFFFF);
+      return kernel::X_ERROR_SUCCESS;
+    }
     return ToInputResult(result.error());
   }
   X_INPUT_CAPABILITIES* out = caps;
   *out = ToXInputCapabilities(*result);
   return kernel::X_ERROR_SUCCESS;
 }
+
+namespace {
+
+// Forces a virtual gamepad button for menu testing without a physical pad.
+bool ApplyForcedButton(X_INPUT_STATE* out) {
+  char env[16] = {};
+  if (!GetEnvironmentVariableA("KP_PRESS_BUTTON", env, sizeof(env))) {
+    return false;
+  }
+  const u32 button = static_cast<u32>(std::strtoul(env, nullptr, 0));
+  static u32 calls = 0;
+  ++calls;
+  if (calls > 300 && (calls % 90) < 4) {
+    static u32 press_logs = 0;
+    if (press_logs++ < 5) {
+      std::fprintf(stderr, "[forcebtn] press 0x%04X call=%u\n", button, calls);
+      std::fflush(stderr);
+    }
+    out->gamepad.buttons =
+        static_cast<u16>(static_cast<u32>(static_cast<u16>(out->gamepad.buttons)) | button);
+  }
+  return true;
+}
+
+}  // namespace
 
 u32 XamInputGetState_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_STATE> input_state) {
   if (CurrentXAM().CountInputStateCall() <= 5) {
@@ -122,12 +174,23 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_STATE> i
     return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
   }
   auto result = input->GetState(actual_user_index);
+  char forced_env[16] = {};
+  const bool force_button = GetEnvironmentVariableA("KP_PRESS_BUTTON", forced_env, sizeof(forced_env)) != 0;
   if (!result) {
+    if (force_button && input_state) {
+      X_INPUT_STATE* out = input_state;
+      *out = {};
+      out->packet_number = 1;
+      out->gamepad.buttons = 0;
+      ApplyForcedButton(out);
+      return kernel::X_ERROR_SUCCESS;
+    }
     return ToInputResult(result.error());
   }
   if (input_state) {
     X_INPUT_STATE* out = input_state;
     *out = ToXInputState(*result);
+    ApplyForcedButton(out);
   }
   return kernel::X_ERROR_SUCCESS;
 }

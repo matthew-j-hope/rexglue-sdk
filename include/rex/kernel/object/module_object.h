@@ -234,7 +234,8 @@ struct ModuleObject : public ILoadedModule, public rex::NonCopyable {
    *
    * @return The guest address, 0 when the module has no such export.
    */
-  REX_KERNEL_API u32 GetExportAddress(std::string_view export_name) const;
+  REX_KERNEL_API u32 GetExportAddress(std::string_view export_name,
+                                      u32 caller_address = 0) const;
 
   /** Returns the XEX image of a user module, null when the module is not an XEX. */
   REX_KERNEL_API rex::kernel::XEXModule* GetXEX();

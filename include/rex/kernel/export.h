@@ -27,6 +27,7 @@ enum class ExportModule : u8 {
   kXboxkrnl,
   kXAM,
   kXBDM,
+  kNuiApi,
 };
 
 enum class ExportType : u8 {
@@ -65,6 +66,13 @@ REX_KERNEL_API std::span<const ExportEntry> GetExports(ExportModule module);
  * @return The row, or null when the module has no such ordinal.
  */
 REX_KERNEL_API const ExportEntry* FindByOrdinal(ExportModule module, u16 ordinal);
+
+/**
+ * Finds a row by name, ignoring case.
+ *
+ * @return The row, or null when the module has no export with that name.
+ */
+REX_KERNEL_API const ExportEntry* FindByName(ExportModule module, std::string_view name);
 
 /**
  * Reports whether an export never returns to its caller.

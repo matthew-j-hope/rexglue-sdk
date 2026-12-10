@@ -1140,6 +1140,71 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
   TextureKey texture_key = vulkan_texture.GetKey();
 
+  char fake_depth_env[8] = {};
+  if (GetEnvironmentVariableA("KP_FAKE_DEPTH", fake_depth_env, sizeof(fake_depth_env)) &&
+      texture_key.GetWidth() == 320 && texture_key.GetHeight() == 240 &&
+      static_cast<u32>(texture_key.format) == 24) {
+    const xenos::GuestTextureLayout fake_layout = texture_key.GetGuestLayout();
+    const u32 width = texture_key.GetWidth();
+    const u32 height = texture_key.GetHeight();
+    const u32 stride = fake_layout.base.row_pitch_bytes;
+    const u32 extent = fake_layout.base.level_data_extent_bytes
+                           ? fake_layout.base.level_data_extent_bytes
+                           : stride * height;
+    std::vector<u8> frame(extent, 0);
+    const u16 player_pixel = static_cast<u16>((1500u << 3) | 2u);
+    auto write_pixel = [&](u32 x, u32 y) {
+      u32 offset;
+      if (texture_key.tiled) {
+        offset = static_cast<u32>(
+            xenos::GetTiledOffset2D(static_cast<i32>(x), static_cast<i32>(y),
+                                    static_cast<u32>(texture_key.pitch) << 5, 1));
+      } else {
+        offset = y * stride + x * 2;
+      }
+      if (offset + 1 < frame.size()) {
+        frame[offset] = static_cast<u8>(player_pixel >> 8);
+        frame[offset + 1] = static_cast<u8>(player_pixel & 0xFF);
+      }
+    };
+    for (u32 y = height / 4; y < height * 3 / 4; ++y) {
+      for (u32 x = width / 4; x < width * 3 / 4; ++x) {
+        write_pixel(x, y);
+      }
+    }
+    GetSharedMemory().WritePhysical(
+        static_cast<u32>(texture_key.base_page) << 12,
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(frame.data()),
+                                   frame.size()));
+    static bool fake_logged = false;
+    if (!fake_logged) {
+      fake_logged = true;
+      std::fprintf(stderr,
+                   "[fakedepth] injected 320x240 depth at 0x%08X tiled=%u pitch=%u stride=%u "
+                   "extent=%u value=0x%04X\n",
+                   static_cast<u32>(texture_key.base_page) << 12,
+                   static_cast<u32>(texture_key.tiled), static_cast<u32>(texture_key.pitch), stride,
+                   extent, player_pixel);
+    }
+  }
+
+  char log_tex_env[8] = {};
+  if (GetEnvironmentVariableA("KP_LOG_TEX", log_tex_env, sizeof(log_tex_env))) {
+    static std::set<u64> logged_textures;
+    const u64 log_key = (static_cast<u64>(texture_key.base_page) << 40) |
+                        (static_cast<u64>(texture_key.GetWidth()) << 24) |
+                        (static_cast<u64>(texture_key.GetHeight()) << 8) |
+                        static_cast<u64>(texture_key.format);
+    if (logged_textures.insert(log_key).second && logged_textures.size() <= 300) {
+      std::fprintf(stderr,
+                   "[texload] base=0x%08X w=%u h=%u fmt=%u tiled=%u pitch=%u dim=%u\n",
+                   static_cast<u32>(texture_key.base_page) << 12, texture_key.GetWidth(),
+                   texture_key.GetHeight(), static_cast<u32>(texture_key.format),
+                   static_cast<u32>(texture_key.tiled), static_cast<u32>(texture_key.pitch),
+                   static_cast<u32>(texture_key.dimension));
+    }
+  }
+
   const HostFormatPair& host_format_pair = GetHostFormatPair(texture_key);
   bool host_format_is_signed;
   if (IsSignedVersionSeparateForFormat(texture_key)) {

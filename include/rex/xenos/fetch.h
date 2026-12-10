@@ -194,6 +194,8 @@ constexpr u32 kTextureSubresourceAlignmentBytes = 1 << kTextureSubresourceAlignm
 
 constexpr u32 kTexture1DMaxWidthLog2 = 24;
 constexpr u32 kTexture1DMaxWidth = 1 << kTexture1DMaxWidthLog2;
+// Rows materialized when a wide 1D texture (> 8192 texels) is mapped to 2D.
+constexpr u32 kTexture1DWideMaxRows = 128;
 constexpr u32 kTexture2DCubeMaxWidthHeightLog2 = 13;
 constexpr u32 kTexture2DCubeMaxWidthHeight = 1 << kTexture2DCubeMaxWidthHeightLog2;
 constexpr u32 kTexture2DMaxStackDepthLog2 = 6;

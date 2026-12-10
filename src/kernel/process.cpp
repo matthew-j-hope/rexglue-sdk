@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -261,6 +262,7 @@ void kernel::TitleState::RemoveTitleTerminateNotification(u32 registration) {
 }
 
 bool kernel::TitleState::RunTitleTerminateNotifications(std::chrono::milliseconds timeout) {
+  std::fprintf(stderr, "[term] RunTitleTerminateNotifications\n");
   std::vector<u32> registrations;
   {
     std::lock_guard lock(terminate_mutex_);

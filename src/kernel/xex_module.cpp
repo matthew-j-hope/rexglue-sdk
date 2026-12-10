@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <unordered_map>
@@ -381,6 +382,9 @@ bool XEXModule::SetupLibraryImports(std::string_view name,
     }
     const auto* kernel_export = rex::kernel::FindByOrdinal(kernel->exports, ordinal);
     if (kernel_export && kernel_export->type == rex::kernel::ExportType::kFunction) {
+      std::fprintf(stderr, "[import] %s:%u %.*s thunk=0x%08X\n", base_name.c_str(), ordinal,
+                   static_cast<int>(kernel_export->name.size()), kernel_export->name.data(),
+                   import_info.thunk_address);
       *GetAddressSpace()->TranslateVirtual<be_u32*>(import_info.value_address) =
           import_info.thunk_address;
       REXSYS_DEBUG("Patched function import {}:{:#x} ({}) -> {:#x}", base_name, ordinal,

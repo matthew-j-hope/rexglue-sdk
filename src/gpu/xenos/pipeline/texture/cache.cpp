@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 
 #include <rex/assert.h>
@@ -723,14 +725,54 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
   if (base_page == 0 && mip_page == 0) {
     return;
   }
+  u32 pitch = fetch.pitch;
   if (fetch.dimension == xenos::DataDimension::k1D) {
+    {
+      // Temporary diagnostic: each distinct 1D fetch constant once.
+      static std::mutex fetch_log_mutex;
+      static std::unordered_set<u64> fetch_logged;
+      std::lock_guard<std::mutex> lock(fetch_log_mutex);
+      u64 key = (u64(fetch.dword_0) << 32) ^ fetch.dword_3 ^ (u64(fetch.dword_1 & 0x3F) << 20) ^
+                (u64(width_minus_1) << 40);
+      if (fetch_logged.size() < 32 && fetch_logged.insert(key).second) {
+        std::fprintf(stderr,
+                     "[tex1d] width=%u fmt=%u num_format=%u signs=%u%u%u%u swizzle=%03X "
+                     "base=%08X dwords %08X %08X %08X %08X %08X %08X\n",
+                     width_minus_1 + 1, static_cast<u32>(fetch.format), fetch.num_format,
+                     static_cast<u32>(fetch.sign_x), static_cast<u32>(fetch.sign_y),
+                     static_cast<u32>(fetch.sign_z), static_cast<u32>(fetch.sign_w),
+                     fetch.swizzle, base_page << 12, fetch.dword_0, fetch.dword_1,
+                     fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
+      }
+    }
     bool is_invalid_1d = false;
+    // Wide 1D textures (more than 8192 texels; Kinect titles use 640x480 = 307200 for depth)
+    // are mapped to a 2D grid of 8192-texel rows. The shader translator converts the 1D
+    // coordinate using the width from the fetch constant. Guest data is linear, so the rows are
+    // contiguous in memory.
     if (width_minus_1 >= xenos::kTexture2DCubeMaxWidthHeight) {
-      REXGPU_ERROR(
-          "1D texture is too wide ({}) and is ignored. Report the title to ReXGlue "
-          "developers",
-          width_minus_1 + 1);
-      is_invalid_1d = true;
+      u32 total_width = width_minus_1 + 1;
+      u32 row_width = xenos::kTexture2DCubeMaxWidthHeight;
+      u32 num_rows = (total_width + row_width - 1) / row_width;
+      if (num_rows > xenos::kTexture1DWideMaxRows) {
+        static std::mutex clamped_widths_mutex;
+        static std::unordered_set<u32> clamped_widths;
+        bool first_time;
+        {
+          std::lock_guard<std::mutex> lock(clamped_widths_mutex);
+          first_time = clamped_widths.emplace(total_width).second;
+        }
+        if (first_time) {
+          REXGPU_WARN(
+              "Wide 1D texture of {} texels needs {} rows of {}, only {} are materialized",
+              total_width, num_rows, row_width, xenos::kTexture1DWideMaxRows);
+        }
+        num_rows = xenos::kTexture1DWideMaxRows;
+      }
+      width_minus_1 = row_width - 1;
+      height_minus_1 = num_rows - 1;
+      mip_max_level = 0;
+      pitch = xenos::kTexture2DCubeMaxWidthHeight >> 5;
     }
     REX_ASSERT(!fetch.tiled);
     if (fetch.tiled) {
@@ -761,7 +803,7 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
   key_out.width_minus_1 = width_minus_1;
   key_out.height_minus_1 = height_minus_1;
   key_out.depth_or_array_size_minus_1 = depth_or_array_size_minus_1;
-  key_out.pitch = fetch.pitch;
+  key_out.pitch = pitch;
   key_out.mip_max_level = mip_max_level;
   key_out.tiled = fetch.tiled;
   key_out.packed_mips = fetch.packed_mips;

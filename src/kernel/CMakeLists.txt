@@ -41,7 +41,7 @@ foreach (kernel_target rexkernel-objects rexkernel)
   target_link_libraries(
     ${kernel_target}
     PUBLIC rexbase rexppc simde
-    PRIVATE tomlplusplus excrypt xxHash::xxhash tlsf libavcodec libavutil
+    PRIVATE tomlplusplus excrypt xxHash::xxhash tlsf libavcodec libavutil mspack
   )
 
   if (REXGLUE_ENABLE_TRACY)
@@ -151,6 +151,10 @@ set(REXKERNEL_SOURCES
     xam/forward.cpp
     xam/xam_forwards.cpp
     xam/xam_stub.cpp
+    nuiapi/nuiapi_exports.cpp
+    xboxkrnl/xboxkrnl_ldi.cpp
+    xboxkrnl/xboxkrnl_nui_camera.cpp
+    xboxkrnl/xboxkrnl_nui_mic.cpp
 )
 
 list(TRANSFORM REXKERNEL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")

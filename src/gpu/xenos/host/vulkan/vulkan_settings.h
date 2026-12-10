@@ -68,12 +68,12 @@ class VulkanSettings : public SettingOwner {
               kInitOnly);
   REX_SETTING(bool, log_debug_messages, true, "Log Vulkan debug messages");
   REX_SETTING(bool, render_pass_clear, true, "Clear render pass during presentation");
-  REX_SETTING(bool, allow_present_mode_immediate, true,
+  REX_SETTING(bool, allow_present_mode_immediate, false,
               "Allow immediate present mode (may tear). Also used with gpu.vsync when mailbox is "
               "unavailable. Disable it and mailbox to get blocking FIFO presentation");
-  REX_SETTING(bool, allow_present_mode_mailbox, true,
+  REX_SETTING(bool, allow_present_mode_mailbox, false,
               "Allow mailbox present mode (triple buffering)");
-  REX_SETTING(bool, allow_present_mode_fifo_relaxed, true, "Allow FIFO relaxed present mode");
+  REX_SETTING(bool, allow_present_mode_fifo_relaxed, false, "Allow FIFO relaxed present mode");
   REX_SETTING(bool, validation, false, "Enable Vulkan validation layers", kInitOnly);
   REX_SETTING(bool, prefer_geometry_shader, true,
               "Prefer physical devices supporting geometryShader when selecting automatically",

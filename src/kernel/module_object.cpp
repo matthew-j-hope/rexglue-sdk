@@ -32,8 +32,10 @@ u32 KernelProcAddressByOrdinal(TitleRuntime& runtime, ModuleObject& module, u16 
       runtime_module ? rex::kernel::FindByOrdinal(*runtime_module, ordinal) : nullptr;
   if (!export_entry) {
     REXSYS_DEBUG("GetProcAddressByOrdinal: ordinal {:04X} not found in {}", ordinal, module.name);
+    std::fprintf(stderr, "[xam] ordinal 0x%04X NOT FOUND in %s\n", ordinal, module.name.c_str());
     return 0;
   }
+  std::fprintf(stderr, "[xam] ordinal 0x%04X -> %s\n", ordinal, std::string(export_entry->name).c_str());
 
   if (export_entry->type == rex::kernel::ExportType::kVariable) {
     const u32 address = module.GetVariable(ordinal);
@@ -175,9 +177,18 @@ u32 ModuleObject::GetExportAddress(TitleRuntime& owning_runtime, u16 ordinal, u3
   return UserProcAddressByOrdinal(owning_runtime, *this, ordinal, caller_address);
 }
 
-u32 ModuleObject::GetExportAddress(std::string_view export_name) const {
+u32 ModuleObject::GetExportAddress(std::string_view export_name, u32 caller_address) const {
   if (type == ModuleType::kKernel) {
-    REXSYS_FAIL(0, "GetExportAddress by name is not implemented for kernel modules");
+    const auto runtime_module = rex::kernel::ModuleFromName(name);
+    if (!runtime_module) {
+      return 0;
+    }
+    const auto* export_entry = rex::kernel::FindByName(*runtime_module, export_name);
+    if (!export_entry || export_entry->type != rex::kernel::ExportType::kFunction) {
+      return 0;
+    }
+    return const_cast<ModuleObject*>(this)->GetExportAddress(*runtime, export_entry->ordinal,
+                                                            caller_address);
   }
   const auto* xex = GetXEX();
   return xex ? xex->GetExportAddress(export_name) : 0;

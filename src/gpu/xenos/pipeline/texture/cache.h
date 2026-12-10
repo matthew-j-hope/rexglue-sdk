@@ -125,7 +125,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
            (binding->texture_signed && binding->texture_signed->GetKey().scaled_resolve);
   }
 
- protected:
+protected:
   struct TextureKey {
     /** Physical 4 KB page of the base mip, without the A/C/E address range prefix. */
     u32 base_page : 17;
@@ -176,6 +176,21 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
   };
   static_assert(std::is_trivially_copyable_v<TextureKey> &&
                 std::has_unique_object_representations_v<TextureKey>);
+
+ public:
+  /** Diagnostic helper: converts a texture fetch constant to primitive dimensions. */
+  void GetTextureKeyDimsForDiagnostics(const xenos::TextureFetch& fetch, u32& width_out,
+                                       u32& height_out, u32& format_out,
+                                       bool& valid_out) const {
+    TextureKey key;
+    GetTextureKeyFromFetchConstant(fetch, key, nullptr);
+    width_out = key.GetWidth();
+    height_out = key.GetHeight();
+    format_out = static_cast<u32>(key.format);
+    valid_out = key.is_valid != 0;
+  }
+
+ protected:
 
   class REX_GPU_XENOS_API Texture : public rex::NonCopyable {
    public:
