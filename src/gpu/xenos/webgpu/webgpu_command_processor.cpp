@@ -41,23 +41,6 @@
 
 namespace rex::gpu::webgpu {
 
-namespace {
-
-u32 ApplyEndian(u32 value, xenos::Endian endian) {
-  switch (endian) {
-    case xenos::Endian::k8in16:
-      return ((value & 0x00FF00FFu) << 8) | ((value & 0xFF00FF00u) >> 8);
-    case xenos::Endian::k8in32:
-      return std::byteswap(value);
-    case xenos::Endian::k16in32:
-      return std::rotl(value, 16);
-    default:
-      return value;
-  }
-}
-
-}  // namespace
-
 WebGPUCommandProcessor::WebGPUCommandProcessor(XenosGraphicsDriverBase* graphics_system,
                                                const TitleInfo& info, IPhysicalMemory& memory,
                                                IPhysicalWriteWatch& watch,
@@ -125,6 +108,8 @@ void WebGPUCommandProcessor::ShutdownContext() {
     REXGPU_INFO("WebGPU: {} draws, {} without a pipeline", draws_ready_, draws_pipeline_failed_);
   }
   last_resolve_texture_ = nullptr;
+  swap_pipeline_ = nullptr;
+  swap_shader_ = nullptr;
   render_pass_pipeline_ = nullptr;
   shared_memory_bind_group_ = nullptr;
   constant_pages_.clear();
@@ -500,6 +485,61 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   return true;
 }
 
+WebGPUCommandProcessor::ConstantPage* WebGPUCommandProcessor::GetConstantPage(size_t index) {
+  static constexpr u32 kBindingSizes[SPIRVShaderTranslator::kConstantBufferCount] = {
+      sizeof(SPIRVShaderTranslator::SystemConstants), kFloatConstantsBindingSize,
+      kFloatConstantsBindingSize, kBoolLoopConstantsBindingSize, kFetchConstantsBindingSize};
+  while (constant_pages_.size() <= index) {
+    auto page = std::make_unique<ConstantPage>();
+    wgpu::BufferDescriptor descriptor{};
+    descriptor.label = "xe_constants";
+    descriptor.size = kConstantPageSize;
+    descriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+    page->buffer = provider_->GetDevice().CreateBuffer(&descriptor);
+    if (!page->buffer) {
+      return nullptr;
+    }
+    wgpu::BindGroupEntry entries[SPIRVShaderTranslator::kConstantBufferCount] = {};
+    for (u32 i = 0; i < SPIRVShaderTranslator::kConstantBufferCount; ++i) {
+      entries[i].binding = i;
+      entries[i].buffer = page->buffer;
+      entries[i].size = kBindingSizes[i];
+    }
+    wgpu::BindGroupDescriptor group_descriptor{};
+    group_descriptor.layout = pipeline_cache_->GetConstantsLayout();
+    group_descriptor.entryCount = SPIRVShaderTranslator::kConstantBufferCount;
+    group_descriptor.entries = entries;
+    page->bind_group = provider_->GetDevice().CreateBindGroup(&group_descriptor);
+    page->data.resize(kConstantPageSize);
+    constant_pages_.push_back(std::move(page));
+  }
+  return constant_pages_[index].get();
+}
+
+bool WebGPUCommandProcessor::AllocateTransientUniform(const void* data, u32 size,
+                                                      wgpu::Buffer& buffer_out, u32& offset_out) {
+  const size_t alignment = provider_->GetLimits().minUniformBufferOffsetAlignment;
+  ConstantPage* page = GetConstantPage(constant_page_current_);
+  if (!page) {
+    return false;
+  }
+  size_t offset = rex::RoundUpPow2(page->used, alignment);
+  if (offset + size > kConstantPageSize) {
+    page = GetConstantPage(++constant_page_current_);
+    if (!page) {
+      return false;
+    }
+    // The draw constants are in the previous page; the next draw writes them again.
+    constants_valid_ = false;
+    offset = 0;
+  }
+  std::memcpy(page->data.data() + offset, data, size);
+  page->used = offset + size;
+  buffer_out = page->buffer;
+  offset_out = static_cast<u32>(offset);
+  return true;
+}
+
 bool WebGPUCommandProcessor::UpdateConstants(
     const Shader& vertex_shader, const Shader* pixel_shader, wgpu::BindGroup& bind_group_out,
     u32 (&offsets_out)[SPIRVShaderTranslator::kConstantBufferCount]) {
@@ -514,33 +554,7 @@ bool WebGPUCommandProcessor::UpdateConstants(
                 SPIRVShaderTranslator::kConstantBufferBoolLoop == 3 &&
                 SPIRVShaderTranslator::kConstantBufferFetch == 4);
 
-  auto get_page = [&](size_t index) -> ConstantPage* {
-    while (constant_pages_.size() <= index) {
-      auto page = std::make_unique<ConstantPage>();
-      wgpu::BufferDescriptor descriptor{};
-      descriptor.label = "xe_constants";
-      descriptor.size = kConstantPageSize;
-      descriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-      page->buffer = provider_->GetDevice().CreateBuffer(&descriptor);
-      if (!page->buffer) {
-        return nullptr;
-      }
-      wgpu::BindGroupEntry entries[SPIRVShaderTranslator::kConstantBufferCount] = {};
-      for (u32 i = 0; i < SPIRVShaderTranslator::kConstantBufferCount; ++i) {
-        entries[i].binding = i;
-        entries[i].buffer = page->buffer;
-        entries[i].size = kBindingSizes[i];
-      }
-      wgpu::BindGroupDescriptor group_descriptor{};
-      group_descriptor.layout = pipeline_cache_->GetConstantsLayout();
-      group_descriptor.entryCount = SPIRVShaderTranslator::kConstantBufferCount;
-      group_descriptor.entries = entries;
-      page->bind_group = provider_->GetDevice().CreateBindGroup(&group_descriptor);
-      page->data.resize(kConstantPageSize);
-      constant_pages_.push_back(std::move(page));
-    }
-    return constant_pages_[index].get();
-  };
+  auto get_page = [this](size_t index) { return GetConstantPage(index); };
 
   // The contents of each buffer, packed like the Vulkan backend packs them.
   auto build = [&](u32 index, std::vector<u8>& out) {
@@ -678,9 +692,11 @@ bool WebGPUCommandProcessor::IssueCopy() {
   if (!render_target_cache_) {
     return true;
   }
-  // Only the clear part of resolves is done yet; the color source is remembered for
-  // present_render_target.
-  render_target_cache_->ResolveClear();
+  u32 written_address, written_length;
+  if (!render_target_cache_->Resolve(*shared_memory_, written_address, written_length)) {
+    return false;
+  }
+  // The color source is remembered for present_render_target.
   const u32 source = register_file_->Get<xenos::reg::RB_COPY_CONTROL>().copy_src_select;
   const u32 dest_base =
       register_file_->Get<u32>(xenos::Register::RB_COPY_DEST_BASE) & 0x1FFFFFFFu;
@@ -693,75 +709,181 @@ bool WebGPUCommandProcessor::IssueCopy() {
   return true;
 }
 
-bool WebGPUCommandProcessor::ReadFrontBuffer(u32& width_out, u32& height_out) {
+bool WebGPUCommandProcessor::GetFrontBuffer(FrontBuffer& front_buffer_out) {
   const xenos::TextureFetch fetch = register_file_->GetTextureFetch(0);
   if (fetch.type != xenos::FetchConstantType::kTexture ||
       fetch.dimension != xenos::DataDimension::k2DOrStacked || fetch.base_address == 0) {
     return false;
   }
-  if (fetch.format != xenos::TextureFormat::k_8_8_8_8) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      REXGPU_WARN("WebGPU: front buffer format {} is not read yet",
-                  static_cast<u32>(fetch.format));
+  u32 format;
+  switch (fetch.format) {
+    case xenos::TextureFormat::k_8_8_8_8:
+      format = 0;
+      break;
+    case xenos::TextureFormat::k_2_10_10_10:
+      format = 1;
+      break;
+    default: {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXGPU_WARN("WebGPU: front buffer format {} is not read yet",
+                    static_cast<u32>(fetch.format));
+      }
+      return false;
     }
-    return false;
   }
   const u32 width = fetch.size_2d.width + 1;
   const u32 height = fetch.size_2d.height + 1;
   // Row pitch in texels, a multiple of 32.
   const u32 pitch = fetch.pitch ? (fetch.pitch << 5) : ((width + 31) & ~u32(31));
   const u32 rows = fetch.tiled ? ((height + 31) & ~u32(31)) : height;
-  const u32 base = fetch.base_address << 12;
-  auto span = physical_memory_.GetReadOnlyPhysicalSpan({base, pitch * rows * 4});
-  if (!span) {
+  front_buffer_out.base = fetch.base_address << 12;
+  front_buffer_out.size = pitch * rows * 4;
+  front_buffer_out.width = width;
+  front_buffer_out.height = height;
+  front_buffer_out.constants = {front_buffer_out.base >> 2,
+                                pitch,
+                                u32(fetch.tiled),
+                                static_cast<u32>(fetch.endianness),
+                                u32(fetch.swizzle),
+                                format,
+                                0,
+                                0};
+  return true;
+}
+
+wgpu::RenderPipeline WebGPUCommandProcessor::GetSwapPipeline(wgpu::TextureFormat format) {
+  if (swap_pipeline_ && swap_pipeline_format_ == format) {
+    return swap_pipeline_;
+  }
+  // Reads the front buffer from the shared memory: untiles, swaps bytes and swizzles.
+  static const char kSwapShader[] = R"(
+@group(0) @binding(0) var<storage, read> memory : array<u32>;
+struct Constants {
+  base_dwords : u32,
+  pitch : u32,
+  tiled : u32,
+  endian : u32,
+  swizzle : u32,
+  format : u32,
+}
+@group(0) @binding(1) var<uniform> constants : Constants;
+
+@vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn tiled_offset(x : i32, y : i32, pitch : u32) -> i32 {
+  let aligned_pitch = i32((pitch + 31u) & ~31u);
+  let macro_offset = ((x >> 5) + (y >> 5) * (aligned_pitch >> 5)) << 9;
+  let micro = ((x & 7) + ((y & 0xE) << 2)) << 2;
+  let offset = macro_offset + ((micro & ~0xF) << 1) + (micro & 0xF) + ((y & 1) << 4);
+  return ((offset & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset & 0x1C0) << 2) +
+         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 0x3F);
+}
+
+@fragment fn fs(@builtin(position) position : vec4f) -> @location(0) vec4f {
+  let x = i32(position.x);
+  let y = i32(position.y);
+  var offset : u32;
+  if (constants.tiled != 0u) {
+    offset = u32(tiled_offset(x, y, constants.pitch));
+  } else {
+    offset = (u32(y) * constants.pitch + u32(x)) * 4u;
+  }
+  var value = memory[constants.base_dwords + (offset >> 2u)];
+  // Endianness: 1 8-in-16, 2 8-in-32, 3 16-in-32.
+  if (constants.endian == 1u || constants.endian == 2u) {
+    value = ((value >> 8u) & 0x00FF00FFu) | ((value << 8u) & 0xFF00FF00u);
+  }
+  if (constants.endian == 2u || constants.endian == 3u) {
+    value = (value >> 16u) | (value << 16u);
+  }
+  var components : vec4f;
+  if (constants.format == 0u) {
+    components = unpack4x8unorm(value);
+  } else {
+    components = vec4f(f32(value & 0x3FFu) / 1023.0, f32((value >> 10u) & 0x3FFu) / 1023.0,
+                       f32((value >> 20u) & 0x3FFu) / 1023.0, f32(value >> 30u) / 3.0);
+  }
+  var result : vec4f;
+  for (var i = 0u; i < 4u; i++) {
+    let component = (constants.swizzle >> (3u * i)) & 7u;
+    if (component < 4u) {
+      result[i] = components[component];
+    } else {
+      // 4 is the constant 0, 5 the constant 1.
+      result[i] = select(0.0, 1.0, component == 5u);
+    }
+  }
+  return result;
+}
+)";
+  const wgpu::Device& device = provider_->GetDevice();
+  if (!swap_shader_) {
+    wgpu::ShaderSourceWGSL source{};
+    source.code = kSwapShader;
+    wgpu::ShaderModuleDescriptor module_descriptor{};
+    module_descriptor.nextInChain = &source;
+    module_descriptor.label = "xe_swap";
+    swap_shader_ = device.CreateShaderModule(&module_descriptor);
+  }
+  wgpu::ColorTargetState target{};
+  target.format = format;
+  wgpu::FragmentState fragment{};
+  fragment.module = swap_shader_;
+  fragment.entryPoint = "fs";
+  fragment.targetCount = 1;
+  fragment.targets = &target;
+  wgpu::RenderPipelineDescriptor descriptor{};
+  descriptor.label = "xe_swap";
+  descriptor.vertex.module = swap_shader_;
+  descriptor.vertex.entryPoint = "vs";
+  descriptor.fragment = &fragment;
+  swap_pipeline_ = device.CreateRenderPipeline(&descriptor);
+  swap_pipeline_format_ = format;
+  return swap_pipeline_;
+}
+
+bool WebGPUCommandProcessor::DrawFrontBuffer(const FrontBuffer& front_buffer,
+                                             const wgpu::Texture& output) {
+  wgpu::RenderPipeline pipeline = GetSwapPipeline(output.GetFormat());
+  wgpu::Buffer constants_buffer;
+  u32 constants_offset;
+  if (!pipeline ||
+      !AllocateTransientUniform(front_buffer.constants.data(),
+                                sizeof(front_buffer.constants), constants_buffer,
+                                constants_offset)) {
     return false;
   }
-  const std::byte* source = span.value().data();
-
-  // Output channel i takes guest component swizzle_i; 4 and 5 are the constants 0 and 1.
-  u32 shifts[4];
-  u32 constants[4];
-  for (u32 i = 0; i < 4; ++i) {
-    const u32 component = (fetch.swizzle >> (3 * i)) & 7;
-    shifts[i] = component < 4 ? component * 8 : 32;
-    constants[i] = component == xenos::REXGPU_SWIZZLE_1 ? 0xFFu : 0u;
-  }
-
-  front_buffer_rgba8_.resize(size_t(width) * height);
-  u32* dest = front_buffer_rgba8_.data();
-  for (u32 y = 0; y < height; ++y) {
-    for (u32 x = 0; x < width; ++x) {
-      const u32 offset = fetch.tiled ? static_cast<u32>(xenos::GetTiledOffset2D(
-                                           static_cast<i32>(x), static_cast<i32>(y), pitch, 2))
-                                     : (y * pitch + x) * 4;
-      u32 value;
-      std::memcpy(&value, source + offset, sizeof(value));
-      value = ApplyEndian(value, fetch.endianness);
-      u32 rgba = 0;
-      for (u32 i = 0; i < 4; ++i) {
-        const u32 component = shifts[i] < 32 ? (value >> shifts[i]) & 0xFFu : constants[i];
-        rgba |= component << (8 * i);
-      }
-      *dest++ = rgba;
-    }
-  }
-  static bool described = false;
-  if (!described) {
-    described = true;
-    size_t nonzero = 0;
-    for (u32 pixel : front_buffer_rgba8_) {
-      nonzero += (pixel & 0x00FFFFFFu) != 0;
-    }
-    REXGPU_INFO(
-        "WebGPU: front buffer at 0x{:08X}, {}x{}, pitch {}, tiled {}, endian {}, swizzle 0x{:03X}, "
-        "{} of {} pixels not black",
-        base, width, height, pitch, u32(fetch.tiled), static_cast<u32>(fetch.endianness),
-        u32(fetch.swizzle), nonzero, front_buffer_rgba8_.size());
-  }
-  width_out = width;
-  height_out = height;
+  wgpu::BindGroupEntry entries[2] = {};
+  entries[0].binding = 0;
+  entries[0].buffer = shared_memory_->GetBuffer();
+  entries[1].binding = 1;
+  entries[1].buffer = constants_buffer;
+  entries[1].offset = constants_offset;
+  entries[1].size = sizeof(front_buffer.constants);
+  wgpu::BindGroupDescriptor group_descriptor{};
+  group_descriptor.layout = pipeline.GetBindGroupLayout(0);
+  group_descriptor.entryCount = 2;
+  group_descriptor.entries = entries;
+  wgpu::BindGroup group = provider_->GetDevice().CreateBindGroup(&group_descriptor);
+  wgpu::RenderPassColorAttachment attachment{};
+  attachment.view = output.CreateView();
+  attachment.depthSlice = wgpu::kDepthSliceUndefined;
+  attachment.loadOp = wgpu::LoadOp::Clear;
+  attachment.storeOp = wgpu::StoreOp::Store;
+  wgpu::RenderPassDescriptor pass_descriptor{};
+  pass_descriptor.colorAttachmentCount = 1;
+  pass_descriptor.colorAttachments = &attachment;
+  wgpu::RenderPassEncoder pass = GetCommandEncoder().BeginRenderPass(&pass_descriptor);
+  pass.SetPipeline(pipeline);
+  pass.SetBindGroup(0, group);
+  pass.Draw(3);
+  pass.End();
+  Submit();
   return true;
 }
 
@@ -776,11 +898,13 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
         "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} unsupported, {} "
-        "with memexport skipped; {} pipelines; {} clears, {} skipped; last resolve source {}x{} "
-        "format {} samples {}",
+        "with memexport skipped; {} pipelines; {} clears, {} skipped; {} resolve copies, {} skipped; "
+        "last resolve source {}x{} format {} samples {}",
         draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_unsupported_,
         draws_memexport_skipped_, pipeline_cache_->GetPipelineCount(),
         render_target_cache_->GetClearCount(), render_target_cache_->GetClearSkippedCount(),
+        render_target_cache_->GetResolveCopyCount(),
+        render_target_cache_->GetResolveCopySkippedCount(),
         last_resolve_texture_ ? last_resolve_texture_.GetWidth() : 0,
         last_resolve_texture_ ? last_resolve_texture_.GetHeight() : 0,
         last_resolve_texture_ ? static_cast<u32>(last_resolve_texture_.GetFormat()) : 0,
@@ -795,7 +919,7 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   }
   const i32 present_render_target = provider_->GetSettings().present_render_target.Get();
   if (present_render_target) {
-    // The swap's texture fetch constant 0 holds the front buffer, as ReadFrontBuffer reads it.
+    // The swap's texture fetch constant 0 holds the front buffer, as GetFrontBuffer reads it.
     const u32 front_buffer_base =
         frontbuffer_ptr ? (frontbuffer_ptr & 0x1FFFFFFFu)
                         : (register_file_->GetTextureFetch(0).base_address << 12);
@@ -844,15 +968,16 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
     return;
   }
   frame_resolves_.clear();
-  u32 texture_width, texture_height;
-  if (!ReadFrontBuffer(texture_width, texture_height)) {
+  FrontBuffer front_buffer;
+  if (!GetFrontBuffer(front_buffer) ||
+      !shared_memory_->RequestRange(front_buffer.base, front_buffer.size)) {
     return;
   }
   // The texture may be padded; the swap packet gives the visible size.
-  const u32 output_width =
-      frontbuffer_width ? std::min(frontbuffer_width, texture_width) : texture_width;
-  const u32 output_height =
-      frontbuffer_height ? std::min(frontbuffer_height, texture_height) : texture_height;
+  const u32 output_width = frontbuffer_width ? std::min(frontbuffer_width, front_buffer.width)
+                                             : front_buffer.width;
+  const u32 output_height = frontbuffer_height ? std::min(frontbuffer_height, front_buffer.height)
+                                               : front_buffer.height;
 
   const VideoMode video_mode = title_info_.video_mode;
   u32 display_width = std::max(static_cast<u32>(1), video_mode.width);
@@ -861,21 +986,11 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
 
   presenter->RefreshGuestOutput(
       output_width, output_height, display_width, display_height,
-      [this, output_width, output_height, texture_width](
-          Presenter::GuestOutputRefreshContext& context) -> bool {
+      [this, &front_buffer](Presenter::GuestOutputRefreshContext& context) -> bool {
         auto& webgpu_context =
             static_cast<WebGPUPresenter::WebGPUGuestOutputRefreshContext&>(context);
         webgpu_context.SetIs8bpc(true);
-        wgpu::TexelCopyTextureInfo destination{};
-        destination.texture = webgpu_context.GetTexture();
-        wgpu::TexelCopyBufferLayout layout{};
-        layout.bytesPerRow = texture_width * 4;
-        layout.rowsPerImage = output_height;
-        wgpu::Extent3D size = {output_width, output_height, 1};
-        provider_->GetQueue().WriteTexture(&destination, front_buffer_rgba8_.data(),
-                                           size_t(texture_width) * output_height * 4, &layout,
-                                           &size);
-        return true;
+        return DrawFrontBuffer(front_buffer, webgpu_context.GetTexture());
       });
 }
 

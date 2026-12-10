@@ -18,19 +18,24 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/pipeline/render_target/cache.h"
 
 namespace rex::gpu::webgpu {
 
 class WebGPUCommandProcessor;
+class WebGPUSharedMemory;
 
 /**
  * Host render targets on the shared EDRAM ownership tracking. Each render target is a texture
  * as wide as its EDRAM pitch.
  *
+ * Resolves dump the render targets into an EDRAM buffer with WGSL compute shaders, then run the
+ * prebuilt resolve copy shaders (their push constants patched into a uniform buffer) into the
+ * shared memory.
+ *
  * Not done yet: ownership transfers (a render target taking over EDRAM written through another
- * one starts from its own old contents), the copy part of resolves and the pixel shader
- * interlock path.
+ * one starts from its own old contents) and the pixel shader interlock path.
  */
 class WebGPURenderTargetCache final : public RenderTargetCache {
  public:
@@ -50,10 +55,16 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
         : RenderTarget(key), texture_(std::move(texture)), view_(std::move(view)) {}
     const wgpu::Texture& GetTexture() const { return texture_; }
     const wgpu::TextureView& GetView() const { return view_; }
+    /** Color, or the depth aspect of depth, for shader reads. */
+    const wgpu::TextureView& GetSampleView();
+    /** The stencil aspect of a depth target, for shader reads. */
+    const wgpu::TextureView& GetStencilSampleView();
 
    private:
     wgpu::Texture texture_;
     wgpu::TextureView view_;
+    wgpu::TextureView sample_view_;
+    wgpu::TextureView stencil_sample_view_;
   };
 
   WebGPURenderTargetCache(WebGPUCommandProcessor& command_processor,
@@ -77,10 +88,15 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   const RenderPassKey& GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
 
   /**
-   * Does the clear part of a resolve (the copy to memory is not done yet). Ends the open render
-   * pass.
+   * Copies the resolve source into the shared memory, then clears the source if requested. Ends
+   * the open render pass.
+   *
+   * @param written_address_out, written_length_out The range of guest memory written.
    */
-  void ResolveClear();
+  bool Resolve(WebGPUSharedMemory& shared_memory, u32& written_address_out,
+               u32& written_length_out);
+  u64 GetResolveCopyCount() const { return resolve_copy_count_; }
+  u64 GetResolveCopySkippedCount() const { return resolve_copy_skipped_count_; }
   /** Clears requested by resolves, and those skipped (formats without blending, partially). */
   u64 GetClearCount() const { return clear_count_; }
   u64 GetClearSkippedCount() const { return clear_skipped_count_; }
@@ -102,6 +118,11 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   }
 
  private:
+  void ResolveClear(const draw_state::ResolveRequest& resolve_info);
+  /** Writes the render targets covering an EDRAM range into the EDRAM buffer. */
+  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
+  wgpu::ComputePipeline GetDumpPipeline(const RenderTargetKey& key);
+  wgpu::ComputePipeline GetResolveCopyPipeline(draw_state::ResolveCopyShaderIndex index);
   /** Clears a rectangle of a render target with a draw; the value comes from fixed state. */
   void ClearRectangle(WebGPURenderTarget& render_target, const Transfer::Rectangle& rectangle,
                       u64 guest_clear_value);
@@ -115,6 +136,16 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   wgpu::PipelineLayout clear_pipeline_layout_;
   std::map<std::pair<u32, u32>, wgpu::RenderPipeline> clear_pipelines_;
   std::vector<Transfer> clear_transfers_[2];
+  wgpu::Buffer edram_buffer_;
+  /** Keyed on the resource format, sample count and depth bit. */
+  std::map<u32, wgpu::ComputePipeline> dump_pipelines_;
+  std::array<wgpu::ComputePipeline, size_t(draw_state::ResolveCopyShaderIndex::kCount)>
+      resolve_copy_pipelines_{};
+  std::array<bool, size_t(draw_state::ResolveCopyShaderIndex::kCount)>
+      resolve_copy_pipeline_failed_{};
+  std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
+  u64 resolve_copy_count_ = 0;
+  u64 resolve_copy_skipped_count_ = 0;
   u64 clear_count_ = 0;
   u64 clear_skipped_count_ = 0;
   std::array<WebGPURenderTarget*, 1 + xenos::kMaxColorRenderTargets>

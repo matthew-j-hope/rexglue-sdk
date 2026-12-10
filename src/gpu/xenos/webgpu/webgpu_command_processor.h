@@ -42,9 +42,8 @@ class WebGPUUploadBufferPool;
  * Runs PM4, fences, memory and register writes and interrupts like the null command processor,
  * and draws into host render targets with pipelines of the translated guest shaders.
  *
- * Textures are placeholders, resolves are skipped, and a swap presents the front buffer texture
- * read from guest memory and untiled on the CPU (or, for debugging, the render target of the
- * last resolve). Commands are recorded into one encoder and submitted at swaps and before waits;
+ * Textures are placeholders. Resolves write the shared memory on the GPU, and a swap untiles the
+ * front buffer from there (or, for debugging, presents a render target). Commands are recorded into one encoder and submitted at swaps and before waits;
  * anything recorded outside a render pass ends the open render pass.
  */
 class WebGPUCommandProcessor final : public CommandProcessor {
@@ -68,6 +67,14 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   void EndRenderPass();
   /** Submits the recorded commands, if any. */
   void Submit();
+
+  /**
+   * Copies data for a uniform binding used by commands of the current submission; the data is
+   * uploaded at the submit. The offset is aligned for uniform bindings.
+   */
+  bool AllocateTransientUniform(const void* data, u32 size, wgpu::Buffer& buffer_out,
+                                u32& offset_out);
+  WebGPUSharedMemory& GetSharedMemory() { return *shared_memory_; }
 
  protected:
   bool SetupContext() override;
@@ -103,17 +110,26 @@ class WebGPUCommandProcessor final : public CommandProcessor {
     std::vector<u8> data;
     size_t used = 0;
   };
+  ConstantPage* GetConstantPage(size_t index);
   static constexpr size_t kConstantPageSize = size_t(4) << 20;
   static constexpr u32 kFloatConstantsBindingSize = 256 * 4 * sizeof(f32);
   static constexpr u32 kBoolLoopConstantsBindingSize = (8 + 32) * sizeof(u32);
   static constexpr u32 kFetchConstantsBindingSize = 32 * 6 * sizeof(u32);
 
-  /**
-   * Reads the 2D texture of fetch constant 0, the front buffer of a swap, as RGBA8.
-   *
-   * @return False when the fetch constant is not a 2D texture in a supported format.
-   */
-  bool ReadFrontBuffer(u32& width_out, u32& height_out);
+  /** The front buffer of a swap (the texture of fetch constant 0) in the shared memory. */
+  struct FrontBuffer {
+    u32 base;
+    u32 size;
+    u32 width;
+    u32 height;
+    /** For the swap shader: base in dwords, pitch, tiled, endian, swizzle, format, padding. */
+    std::array<u32, 8> constants;
+  };
+  /** @return False when the fetch constant is not a 2D texture in a supported format. */
+  bool GetFrontBuffer(FrontBuffer& front_buffer_out);
+  wgpu::RenderPipeline GetSwapPipeline(wgpu::TextureFormat format);
+  /** Untiles the front buffer from the shared memory into the guest output, and submits. */
+  bool DrawFrontBuffer(const FrontBuffer& front_buffer, const wgpu::Texture& output);
   /** Debugging: reads back the top left of a color render target, converted to RGBA8. */
   bool ReadRenderTargetRGBA8(const wgpu::Texture& texture, u32 width, u32 height,
                              std::vector<u32>& pixels_out);
@@ -159,7 +175,9 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 draws_shader_failed_ = 0;
   u64 draws_unsupported_ = 0;
   u64 draws_memexport_skipped_ = 0;
-  std::vector<u32> front_buffer_rgba8_;
+  wgpu::ShaderModule swap_shader_;
+  wgpu::RenderPipeline swap_pipeline_;
+  wgpu::TextureFormat swap_pipeline_format_ = wgpu::TextureFormat::Undefined;
 };
 
 }  // namespace rex::gpu::webgpu
