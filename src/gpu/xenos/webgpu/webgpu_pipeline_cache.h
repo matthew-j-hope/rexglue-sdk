@@ -12,12 +12,18 @@
 #pragma once
 
 #include <memory>
+#include <map>
 #include <unordered_map>
+#include <vector>
+
+#include <webgpu/webgpu_cpp.h>
 
 #include <rex/string/text.h>
 #include <rex/xenos/register.h>
 
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+#include "gpu/xenos/primitive_processor.h"
+#include "gpu/xenos/webgpu/webgpu_render_target_cache.h"
 #include "gpu/xenos/webgpu/webgpu_shader.h"
 
 namespace rex::gpu::webgpu {
@@ -62,6 +68,104 @@ class WebGPUPipelineCache {
                         WebGPUShader::WebGPUTranslation* pixel_shader);
 
   const SPIRVShaderTranslator& GetTranslator() const { return *shader_translator_; }
+
+  /** Bind group layout of a shader's textures and samplers, with placeholder bindings. */
+  struct TextureLayout {
+    wgpu::BindGroupLayout layout;
+    /** Placeholder textures and a point sampler until there is a texture cache. */
+    wgpu::BindGroup placeholder_bind_group;
+  };
+
+  /** Group 0: the shared memory. */
+  const wgpu::BindGroupLayout& GetSharedMemoryLayout() const { return shared_memory_layout_; }
+  /** Group 1: the constant buffers, all with dynamic offsets. */
+  const wgpu::BindGroupLayout& GetConstantsLayout() const { return constants_layout_; }
+
+  /**
+   * Returns the render pipeline for the current registers and the translated shaders, creating it
+   * if needed, and the texture layouts of groups 2 and 3.
+   *
+   * @param pixel_shader Null to rasterize without a pixel shader (depth only).
+   * @return Null when the state cannot be drawn on WebGPU.
+   */
+  wgpu::RenderPipeline ConfigurePipeline(
+      WebGPUShader::WebGPUTranslation* vertex_shader,
+      WebGPUShader::WebGPUTranslation* pixel_shader,
+      const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
+      xenos::reg::RB_DEPTHCONTROL normalized_depth_control, u32 normalized_color_mask,
+      const WebGPURenderTargetCache::RenderPassKey& render_pass_key,
+      const TextureLayout*& vertex_textures_out, const TextureLayout*& pixel_textures_out);
+
+  u32 GetPipelineCount() const { return static_cast<u32>(pipelines_.size()); }
+
+ private:
+  /** Render pipeline state; compared and hashed as bytes, so always zeroed first. */
+  struct PipelineKey {
+    const void* vertex_translation;
+    const void* pixel_translation;
+    u32 depth_and_color_used;
+    u32 sample_count;
+    wgpu::TextureFormat depth_format;
+    wgpu::TextureFormat color_formats[xenos::kMaxColorRenderTargets];
+    wgpu::PrimitiveTopology topology;
+    wgpu::IndexFormat strip_index_format;
+    wgpu::CullMode cull_mode;
+    wgpu::FrontFace front_face;
+    u32 unclipped_depth;
+    u32 depth_write;
+    wgpu::CompareFunction depth_compare;
+    u32 stencil_enable;
+    wgpu::StencilFaceState stencil_front;
+    wgpu::StencilFaceState stencil_back;
+    u32 stencil_read_mask;
+    u32 stencil_write_mask;
+    i32 depth_bias;
+    f32 depth_bias_slope_scale;
+    struct Target {
+      u32 blend_enable;
+      wgpu::BlendComponent color;
+      wgpu::BlendComponent alpha;
+      u32 write_mask;
+    } targets[xenos::kMaxColorRenderTargets];
+    u32 padding;
+  };
+
+  const TextureLayout* GetTextureLayout(const WebGPUShader* shader, bool is_pixel);
+  wgpu::PipelineLayout GetPipelineLayout(const TextureLayout* vertex_textures,
+                                         const TextureLayout* pixel_textures);
+  wgpu::RenderPipeline CreatePipeline(const PipelineKey& key,
+                                      WebGPUShader::WebGPUTranslation* vertex_shader,
+                                      WebGPUShader::WebGPUTranslation* pixel_shader,
+                                      const wgpu::PipelineLayout& layout);
+  bool CreateBindingResources();
+
+  wgpu::BindGroupLayout shared_memory_layout_;
+  wgpu::BindGroupLayout constants_layout_;
+  wgpu::ShaderModule empty_fragment_shader_;
+  wgpu::Texture placeholder_texture_2d_array_;
+  wgpu::Texture placeholder_texture_3d_;
+  wgpu::Texture placeholder_texture_cube_;
+  wgpu::TextureView placeholder_view_2d_array_;
+  wgpu::TextureView placeholder_view_3d_;
+  wgpu::TextureView placeholder_view_cube_;
+  wgpu::Sampler placeholder_sampler_;
+  /** Key: stage, sampler count, then the dimension of each texture binding. */
+  std::map<std::vector<u32>, std::unique_ptr<TextureLayout>> texture_layouts_;
+  std::map<std::pair<const TextureLayout*, const TextureLayout*>, wgpu::PipelineLayout>
+      pipeline_layouts_;
+  struct PipelineKeyHasher {
+    size_t operator()(const PipelineKey& key) const;
+  };
+  struct PipelineKeyEqual {
+    bool operator()(const PipelineKey& a, const PipelineKey& b) const;
+  };
+  struct Pipeline {
+    wgpu::RenderPipeline pipeline;
+    const TextureLayout* vertex_textures;
+    const TextureLayout* pixel_textures;
+  };
+  std::unordered_map<PipelineKey, Pipeline, PipelineKeyHasher, PipelineKeyEqual> pipelines_;
+  u32 pipelines_failed_ = 0;
 
  private:
   bool TranslateAnalyzedShader(WebGPUShader::WebGPUTranslation& translation);

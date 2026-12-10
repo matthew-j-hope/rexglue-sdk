@@ -11,11 +11,18 @@
 #include "gpu/xenos/webgpu/webgpu_pipeline_cache.h"
 
 #include <algorithm>
+#include <cstring>
+#include <string>
 
 #include <SPIRV/spirv.hpp>
 
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
+
+#ifndef XXH_INLINE_ALL
+#define XXH_INLINE_ALL
+#endif
+#include <xxhash.h>
 
 #include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
@@ -50,10 +57,28 @@ bool WebGPUPipelineCache::Initialize() {
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
       features, /*native_2x_msaa_with_attachments=*/false,
       /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false);
-  return true;
+  return CreateBindingResources();
 }
 
 void WebGPUPipelineCache::Shutdown() {
+  if (!pipelines_.empty() || pipelines_failed_) {
+    REXGPU_INFO("WebGPU: {} render pipelines created, {} failed", pipelines_.size(),
+                pipelines_failed_);
+    pipelines_failed_ = 0;
+  }
+  pipelines_.clear();
+  pipeline_layouts_.clear();
+  texture_layouts_.clear();
+  placeholder_sampler_ = nullptr;
+  placeholder_view_2d_array_ = nullptr;
+  placeholder_view_3d_ = nullptr;
+  placeholder_view_cube_ = nullptr;
+  placeholder_texture_2d_array_ = nullptr;
+  placeholder_texture_3d_ = nullptr;
+  placeholder_texture_cube_ = nullptr;
+  empty_fragment_shader_ = nullptr;
+  constants_layout_ = nullptr;
+  shared_memory_layout_ = nullptr;
   if (modules_created_ || modules_rejected_) {
     REXGPU_INFO("WebGPU: {} shader modules created, {} rejected", modules_created_,
                 modules_rejected_);
@@ -195,6 +220,542 @@ bool WebGPUPipelineCache::TranslateAnalyzedShader(WebGPUShader::WebGPUTranslatio
   }
   ++modules_created_;
   return true;
+}
+
+namespace {
+
+wgpu::CompareFunction ToCompareFunction(xenos::CompareFunction function) {
+  static constexpr wgpu::CompareFunction kMap[] = {
+      wgpu::CompareFunction::Never,   wgpu::CompareFunction::Less,
+      wgpu::CompareFunction::Equal,   wgpu::CompareFunction::LessEqual,
+      wgpu::CompareFunction::Greater, wgpu::CompareFunction::NotEqual,
+      wgpu::CompareFunction::GreaterEqual, wgpu::CompareFunction::Always,
+  };
+  return kMap[static_cast<u32>(function) & 7];
+}
+
+wgpu::StencilOperation ToStencilOperation(xenos::StencilOp op) {
+  static constexpr wgpu::StencilOperation kMap[] = {
+      wgpu::StencilOperation::Keep,           wgpu::StencilOperation::Zero,
+      wgpu::StencilOperation::Replace,        wgpu::StencilOperation::IncrementClamp,
+      wgpu::StencilOperation::DecrementClamp, wgpu::StencilOperation::Invert,
+      wgpu::StencilOperation::IncrementWrap,  wgpu::StencilOperation::DecrementWrap,
+  };
+  return kMap[static_cast<u32>(op) & 7];
+}
+
+wgpu::BlendFactor ToBlendFactor(xenos::BlendFactor factor) {
+  switch (factor) {
+    case xenos::BlendFactor::kOne:
+      return wgpu::BlendFactor::One;
+    case xenos::BlendFactor::kSrcColor:
+      return wgpu::BlendFactor::Src;
+    case xenos::BlendFactor::kOneMinusSrcColor:
+      return wgpu::BlendFactor::OneMinusSrc;
+    case xenos::BlendFactor::kSrcAlpha:
+      return wgpu::BlendFactor::SrcAlpha;
+    case xenos::BlendFactor::kOneMinusSrcAlpha:
+      return wgpu::BlendFactor::OneMinusSrcAlpha;
+    case xenos::BlendFactor::kDstColor:
+      return wgpu::BlendFactor::Dst;
+    case xenos::BlendFactor::kOneMinusDstColor:
+      return wgpu::BlendFactor::OneMinusDst;
+    case xenos::BlendFactor::kDstAlpha:
+      return wgpu::BlendFactor::DstAlpha;
+    case xenos::BlendFactor::kOneMinusDstAlpha:
+      return wgpu::BlendFactor::OneMinusDstAlpha;
+    // WebGPU has no constant alpha factors: like Vulkan without them, the constant color.
+    case xenos::BlendFactor::kConstantColor:
+    case xenos::BlendFactor::kConstantAlpha:
+      return wgpu::BlendFactor::Constant;
+    case xenos::BlendFactor::kOneMinusConstantColor:
+    case xenos::BlendFactor::kOneMinusConstantAlpha:
+      return wgpu::BlendFactor::OneMinusConstant;
+    case xenos::BlendFactor::kSrcAlphaSaturate:
+      return wgpu::BlendFactor::SrcAlphaSaturated;
+    default:
+      return wgpu::BlendFactor::Zero;
+  }
+}
+
+wgpu::BlendComponent ToBlendComponent(xenos::BlendFactor src, xenos::BlendOp op,
+                                      xenos::BlendFactor dst) {
+  wgpu::BlendComponent component;
+  switch (op) {
+    case xenos::BlendOp::kSubtract:
+      component.operation = wgpu::BlendOperation::Subtract;
+      break;
+    case xenos::BlendOp::kMin:
+      component.operation = wgpu::BlendOperation::Min;
+      break;
+    case xenos::BlendOp::kMax:
+      component.operation = wgpu::BlendOperation::Max;
+      break;
+    case xenos::BlendOp::kRevSubtract:
+      component.operation = wgpu::BlendOperation::ReverseSubtract;
+      break;
+    default:
+      component.operation = wgpu::BlendOperation::Add;
+  }
+  if (component.operation == wgpu::BlendOperation::Min ||
+      component.operation == wgpu::BlendOperation::Max) {
+    // WebGPU requires One factors with min and max, which ignore the factors on the guest too.
+    component.srcFactor = wgpu::BlendFactor::One;
+    component.dstFactor = wgpu::BlendFactor::One;
+  } else {
+    component.srcFactor = ToBlendFactor(src);
+    component.dstFactor = ToBlendFactor(dst);
+  }
+  return component;
+}
+
+bool IsBlendable(wgpu::TextureFormat format) {
+  return format != wgpu::TextureFormat::R32Float && format != wgpu::TextureFormat::RG32Float;
+}
+
+}  // namespace
+
+bool WebGPUPipelineCache::CreateBindingResources() {
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  const wgpu::ShaderStage stages = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment;
+
+  {
+    wgpu::BindGroupLayoutEntry entry{};
+    entry.binding = 0;
+    entry.visibility = stages;
+    entry.buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+    wgpu::BindGroupLayoutDescriptor descriptor{};
+    descriptor.label = "xe_shared_memory";
+    descriptor.entryCount = 1;
+    descriptor.entries = &entry;
+    shared_memory_layout_ = device.CreateBindGroupLayout(&descriptor);
+  }
+  {
+    wgpu::BindGroupLayoutEntry entries[SPIRVShaderTranslator::kConstantBufferCount] = {};
+    for (u32 i = 0; i < SPIRVShaderTranslator::kConstantBufferCount; ++i) {
+      entries[i].binding = i;
+      entries[i].visibility = stages;
+      entries[i].buffer.type = wgpu::BufferBindingType::Uniform;
+      entries[i].buffer.hasDynamicOffset = true;
+    }
+    wgpu::BindGroupLayoutDescriptor descriptor{};
+    descriptor.label = "xe_constants";
+    descriptor.entryCount = SPIRVShaderTranslator::kConstantBufferCount;
+    descriptor.entries = entries;
+    constants_layout_ = device.CreateBindGroupLayout(&descriptor);
+  }
+  {
+    // Color targets that a draw does not write keep a zero write mask, needing no output.
+    static const char kEmptyFragmentShader[] = "@fragment fn main() {}\n";
+    wgpu::ShaderSourceWGSL source{};
+    source.code = kEmptyFragmentShader;
+    wgpu::ShaderModuleDescriptor descriptor{};
+    descriptor.nextInChain = &source;
+    descriptor.label = "xe_empty_fragment";
+    empty_fragment_shader_ = device.CreateShaderModule(&descriptor);
+  }
+  auto create_placeholder = [&](wgpu::TextureDimension dimension, u32 layers,
+                                wgpu::TextureViewDimension view_dimension, wgpu::Texture& texture,
+                                wgpu::TextureView& view) {
+    wgpu::TextureDescriptor descriptor{};
+    descriptor.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+    descriptor.dimension = dimension;
+    descriptor.size = {1, 1, layers};
+    descriptor.format = wgpu::TextureFormat::RGBA8Unorm;
+    texture = device.CreateTexture(&descriptor);
+    // Opaque white, so textured geometry shows until there is a texture cache.
+    const u32 white[6] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                          0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    wgpu::TexelCopyTextureInfo destination{};
+    destination.texture = texture;
+    wgpu::TexelCopyBufferLayout layout{};
+    // WriteTexture, unlike buffer copies, has no row alignment.
+    layout.bytesPerRow = sizeof(u32);
+    layout.rowsPerImage = 1;
+    command_processor_.GetProvider().GetQueue().WriteTexture(&destination, white,
+                                                             sizeof(u32) * layers, &layout,
+                                                             &descriptor.size);
+    wgpu::TextureViewDescriptor view_descriptor{};
+    view_descriptor.dimension = view_dimension;
+    view = texture.CreateView(&view_descriptor);
+  };
+  create_placeholder(wgpu::TextureDimension::e2D, 1, wgpu::TextureViewDimension::e2DArray,
+                     placeholder_texture_2d_array_, placeholder_view_2d_array_);
+  create_placeholder(wgpu::TextureDimension::e3D, 1, wgpu::TextureViewDimension::e3D,
+                     placeholder_texture_3d_, placeholder_view_3d_);
+  create_placeholder(wgpu::TextureDimension::e2D, 6, wgpu::TextureViewDimension::Cube,
+                     placeholder_texture_cube_, placeholder_view_cube_);
+  placeholder_sampler_ = device.CreateSampler();
+  return shared_memory_layout_ && constants_layout_ && empty_fragment_shader_ &&
+         placeholder_view_2d_array_ && placeholder_view_3d_ && placeholder_view_cube_ &&
+         placeholder_sampler_;
+}
+
+const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayout(
+    const WebGPUShader* shader, bool is_pixel) {
+  std::vector<u32> key;
+  key.push_back(is_pixel);
+  const std::vector<SPIRVShader::TranslatedTextureBinding>* textures = nullptr;
+  size_t sampler_count = 0;
+  if (shader) {
+    textures = &shader->GetTextureBindingsAfterTranslation();
+    sampler_count = shader->GetSamplerBindingsAfterTranslation().size();
+  }
+  key.push_back(static_cast<u32>(sampler_count));
+  if (textures) {
+    for (const SPIRVShader::TranslatedTextureBinding& texture : *textures) {
+      key.push_back(static_cast<u32>(texture.dimension));
+    }
+  }
+  auto it = texture_layouts_.find(key);
+  if (it != texture_layouts_.end()) {
+    return it->second.get();
+  }
+
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  const size_t texture_count = key.size() - 2;
+  std::vector<wgpu::BindGroupLayoutEntry> layout_entries(texture_count + sampler_count);
+  std::vector<wgpu::BindGroupEntry> group_entries(texture_count + sampler_count);
+  const wgpu::ShaderStage stage = is_pixel ? wgpu::ShaderStage::Fragment : wgpu::ShaderStage::Vertex;
+  for (size_t i = 0; i < texture_count; ++i) {
+    wgpu::BindGroupLayoutEntry& entry = layout_entries[i];
+    entry.binding = static_cast<u32>(i);
+    entry.visibility = stage;
+    entry.texture.sampleType = wgpu::TextureSampleType::Float;
+    switch (static_cast<xenos::FetchOpDimension>(key[2 + i])) {
+      case xenos::FetchOpDimension::k3DOrStacked:
+        entry.texture.viewDimension = wgpu::TextureViewDimension::e3D;
+        group_entries[i].textureView = placeholder_view_3d_;
+        break;
+      case xenos::FetchOpDimension::kCube:
+        entry.texture.viewDimension = wgpu::TextureViewDimension::Cube;
+        group_entries[i].textureView = placeholder_view_cube_;
+        break;
+      default:
+        entry.texture.viewDimension = wgpu::TextureViewDimension::e2DArray;
+        group_entries[i].textureView = placeholder_view_2d_array_;
+    }
+    group_entries[i].binding = entry.binding;
+  }
+  for (size_t i = 0; i < sampler_count; ++i) {
+    wgpu::BindGroupLayoutEntry& entry = layout_entries[texture_count + i];
+    entry.binding = static_cast<u32>(texture_count + i);
+    entry.visibility = stage;
+    entry.sampler.type = wgpu::SamplerBindingType::Filtering;
+    group_entries[texture_count + i].binding = entry.binding;
+    group_entries[texture_count + i].sampler = placeholder_sampler_;
+  }
+  auto layout = std::make_unique<TextureLayout>();
+  wgpu::BindGroupLayoutDescriptor layout_descriptor{};
+  layout_descriptor.entryCount = layout_entries.size();
+  layout_descriptor.entries = layout_entries.data();
+  layout->layout = device.CreateBindGroupLayout(&layout_descriptor);
+  wgpu::BindGroupDescriptor group_descriptor{};
+  group_descriptor.layout = layout->layout;
+  group_descriptor.entryCount = group_entries.size();
+  group_descriptor.entries = group_entries.data();
+  layout->placeholder_bind_group = device.CreateBindGroup(&group_descriptor);
+  const TextureLayout* result = layout.get();
+  texture_layouts_.emplace(std::move(key), std::move(layout));
+  return result;
+}
+
+wgpu::PipelineLayout WebGPUPipelineCache::GetPipelineLayout(const TextureLayout* vertex_textures,
+                                                            const TextureLayout* pixel_textures) {
+  auto key = std::make_pair(vertex_textures, pixel_textures);
+  auto it = pipeline_layouts_.find(key);
+  if (it != pipeline_layouts_.end()) {
+    return it->second;
+  }
+  const wgpu::BindGroupLayout layouts[] = {
+      shared_memory_layout_,
+      constants_layout_,
+      vertex_textures->layout,
+      pixel_textures->layout,
+  };
+  static_assert(SPIRVShaderTranslator::kDescriptorSetSharedMemoryAndEDRAM == 0 &&
+                SPIRVShaderTranslator::kDescriptorSetConstants == 1 &&
+                SPIRVShaderTranslator::kDescriptorSetTexturesVertex == 2 &&
+                SPIRVShaderTranslator::kDescriptorSetTexturesPixel == 3);
+  wgpu::PipelineLayoutDescriptor descriptor{};
+  descriptor.bindGroupLayoutCount = 4;
+  descriptor.bindGroupLayouts = layouts;
+  wgpu::PipelineLayout layout =
+      command_processor_.GetProvider().GetDevice().CreatePipelineLayout(&descriptor);
+  pipeline_layouts_.emplace(key, layout);
+  return layout;
+}
+
+size_t WebGPUPipelineCache::PipelineKeyHasher::operator()(const PipelineKey& key) const {
+  return static_cast<size_t>(XXH3_64bits(&key, sizeof(key)));
+}
+
+bool WebGPUPipelineCache::PipelineKeyEqual::operator()(const PipelineKey& a,
+                                                       const PipelineKey& b) const {
+  return std::memcmp(&a, &b, sizeof(PipelineKey)) == 0;
+}
+
+wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
+    WebGPUShader::WebGPUTranslation* vertex_shader, WebGPUShader::WebGPUTranslation* pixel_shader,
+    const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
+    xenos::reg::RB_DEPTHCONTROL normalized_depth_control, u32 normalized_color_mask,
+    const WebGPURenderTargetCache::RenderPassKey& render_pass_key,
+    const TextureLayout*& vertex_textures_out, const TextureLayout*& pixel_textures_out) {
+  const xenos::RegisterFile& regs = register_file_;
+  if (!render_pass_key.depth_and_color_used) {
+    // Nothing to draw to; the draw is dropped.
+    return nullptr;
+  }
+  PipelineKey key;
+  std::memset(static_cast<void*>(&key), 0, sizeof(key));
+  key.vertex_translation = vertex_shader;
+  key.pixel_translation = pixel_shader;
+  key.depth_and_color_used = render_pass_key.depth_and_color_used;
+  key.sample_count = render_pass_key.sample_count;
+  key.depth_format = render_pass_key.depth_format;
+  for (u32 i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    key.color_formats[i] = render_pass_key.color_formats[i];
+  }
+
+  key.strip_index_format = wgpu::IndexFormat::Undefined;
+  switch (primitive_processing_result.host_primitive_type) {
+    case xenos::PrimitiveType::kPointList:
+      key.topology = wgpu::PrimitiveTopology::PointList;
+      break;
+    case xenos::PrimitiveType::kLineList:
+      key.topology = wgpu::PrimitiveTopology::LineList;
+      break;
+    case xenos::PrimitiveType::kLineStrip:
+      key.topology = wgpu::PrimitiveTopology::LineStrip;
+      break;
+    case xenos::PrimitiveType::kTriangleList:
+    case xenos::PrimitiveType::kRectangleList:
+      key.topology = wgpu::PrimitiveTopology::TriangleList;
+      break;
+    case xenos::PrimitiveType::kTriangleStrip:
+      key.topology = wgpu::PrimitiveTopology::TriangleStrip;
+      break;
+    default:
+      return nullptr;
+  }
+  if ((key.topology == wgpu::PrimitiveTopology::LineStrip ||
+       key.topology == wgpu::PrimitiveTopology::TriangleStrip) &&
+      primitive_processing_result.index_buffer_type !=
+          PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+    key.strip_index_format =
+        primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
+            ? wgpu::IndexFormat::Uint16
+            : wgpu::IndexFormat::Uint32;
+  }
+
+  auto pa_su_sc_mode_cntl = regs.Get<xenos::reg::PA_SU_SC_MODE_CNTL>();
+  const bool primitive_polygonal = draw_state::IsPrimitivePolygonal(regs);
+  key.cull_mode = wgpu::CullMode::None;
+  key.front_face = wgpu::FrontFace::CCW;
+  if (primitive_polygonal) {
+    if (pa_su_sc_mode_cntl.cull_front && pa_su_sc_mode_cntl.cull_back) {
+      // Nothing is drawn; IsRasterizationDone excludes this case.
+      return nullptr;
+    }
+    key.cull_mode = pa_su_sc_mode_cntl.cull_front  ? wgpu::CullMode::Front
+                    : pa_su_sc_mode_cntl.cull_back ? wgpu::CullMode::Back
+                                                   : wgpu::CullMode::None;
+    // As on Direct3D 12: the clip space has Y up.
+    key.front_face = pa_su_sc_mode_cntl.face ? wgpu::FrontFace::CW : wgpu::FrontFace::CCW;
+  }
+  key.unclipped_depth = regs.Get<xenos::reg::PA_CL_CLIP_CNTL>().clip_disable &&
+                        command_processor_.GetProvider().GetDevice().HasFeature(
+                            wgpu::FeatureName::DepthClipControl);
+
+  if (render_pass_key.depth_and_color_used & 1) {
+    if (normalized_depth_control.z_enable) {
+      key.depth_write = normalized_depth_control.z_write_enable;
+      key.depth_compare = ToCompareFunction(normalized_depth_control.zfunc);
+    } else {
+      key.depth_compare = wgpu::CompareFunction::Always;
+    }
+    key.stencil_front.compare = wgpu::CompareFunction::Always;
+    key.stencil_front.failOp = wgpu::StencilOperation::Keep;
+    key.stencil_front.depthFailOp = wgpu::StencilOperation::Keep;
+    key.stencil_front.passOp = wgpu::StencilOperation::Keep;
+    key.stencil_back = key.stencil_front;
+    if (normalized_depth_control.stencil_enable) {
+      key.stencil_enable = 1;
+      key.stencil_front.compare = ToCompareFunction(normalized_depth_control.stencilfunc);
+      key.stencil_front.failOp = ToStencilOperation(normalized_depth_control.stencilfail);
+      key.stencil_front.depthFailOp = ToStencilOperation(normalized_depth_control.stencilzfail);
+      key.stencil_front.passOp = ToStencilOperation(normalized_depth_control.stencilzpass);
+      if (primitive_polygonal && normalized_depth_control.backface_enable) {
+        key.stencil_back.compare = ToCompareFunction(normalized_depth_control.stencilfunc_bf);
+        key.stencil_back.failOp = ToStencilOperation(normalized_depth_control.stencilfail_bf);
+        key.stencil_back.depthFailOp =
+            ToStencilOperation(normalized_depth_control.stencilzfail_bf);
+        key.stencil_back.passOp = ToStencilOperation(normalized_depth_control.stencilzpass_bf);
+      } else {
+        key.stencil_back = key.stencil_front;
+      }
+      // WebGPU has one pair of masks for both faces.
+      auto stencil_ref_mask = regs.Get<xenos::reg::RB_STENCILREFMASK>();
+      key.stencil_read_mask = stencil_ref_mask.stencilmask;
+      key.stencil_write_mask = stencil_ref_mask.stencilwritemask;
+    }
+    f32 depth_bias_slope, depth_bias_constant;
+    draw_state::GetPreferredFacePolygonOffset(regs, primitive_polygonal, depth_bias_slope,
+                                              depth_bias_constant);
+    depth_bias_constant *=
+        regs.Get<xenos::reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24S8
+            ? draw_state::kD3D10PolygonOffsetFactorUnorm24
+            : draw_state::kD3D10PolygonOffsetFactorFloat24;
+    key.depth_bias = static_cast<i32>(std::clamp(depth_bias_constant, -2147483520.0f,
+                                                 2147483520.0f));
+    key.depth_bias_slope_scale = depth_bias_slope * xenos::kPolygonOffsetScaleSubpixelUnit;
+    if (key.depth_bias_slope_scale != key.depth_bias_slope_scale) {
+      key.depth_bias_slope_scale = 0.0f;
+    }
+  }
+
+  for (u32 i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!(render_pass_key.depth_and_color_used & (u32(2) << i))) {
+      continue;
+    }
+    PipelineKey::Target& target = key.targets[i];
+    target.write_mask = pixel_shader ? (normalized_color_mask >> (i * 4)) & 0b1111 : 0;
+    if (!target.write_mask) {
+      continue;
+    }
+    auto blend_control = regs.Get<xenos::reg::RB_BLENDCONTROL>(
+        xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[i]);
+    target.color = ToBlendComponent(blend_control.color_srcblend, blend_control.color_comb_fcn,
+                                    blend_control.color_destblend);
+    target.alpha = ToBlendComponent(blend_control.alpha_srcblend, blend_control.alpha_comb_fcn,
+                                    blend_control.alpha_destblend);
+    const bool replace = [](const wgpu::BlendComponent& c) {
+      return c.operation == wgpu::BlendOperation::Add && c.srcFactor == wgpu::BlendFactor::One &&
+             c.dstFactor == wgpu::BlendFactor::Zero;
+    }(target.color) && target.alpha.operation == wgpu::BlendOperation::Add &&
+                         target.alpha.srcFactor == wgpu::BlendFactor::One &&
+                         target.alpha.dstFactor == wgpu::BlendFactor::Zero;
+    target.blend_enable = !replace && IsBlendable(render_pass_key.color_formats[i]);
+    if (!target.blend_enable) {
+      target.color = wgpu::BlendComponent();
+      target.alpha = wgpu::BlendComponent();
+    }
+  }
+
+  auto it = pipelines_.find(key);
+  if (it != pipelines_.end()) {
+    vertex_textures_out = it->second.vertex_textures;
+    pixel_textures_out = it->second.pixel_textures;
+    return it->second.pipeline;
+  }
+  Pipeline pipeline;
+  pipeline.vertex_textures =
+      GetTextureLayout(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()), false);
+  pipeline.pixel_textures = GetTextureLayout(
+      pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr, true);
+  pipeline.pipeline =
+      CreatePipeline(key, vertex_shader, pixel_shader,
+                     GetPipelineLayout(pipeline.vertex_textures, pipeline.pixel_textures));
+  if (!pipeline.pipeline) {
+    ++pipelines_failed_;
+  }
+  vertex_textures_out = pipeline.vertex_textures;
+  pixel_textures_out = pipeline.pixel_textures;
+  wgpu::RenderPipeline result = pipeline.pipeline;
+  // Failures are kept too, so the error is reported once.
+  pipelines_.emplace(key, std::move(pipeline));
+  return result;
+}
+
+wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
+    const PipelineKey& key, WebGPUShader::WebGPUTranslation* vertex_shader,
+    WebGPUShader::WebGPUTranslation* pixel_shader, const wgpu::PipelineLayout& layout) {
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  wgpu::RenderPipelineDescriptor descriptor{};
+  descriptor.layout = layout;
+  descriptor.vertex.module = vertex_shader->GetShaderModule();
+  descriptor.vertex.entryPoint = "main";
+
+  descriptor.primitive.topology = key.topology;
+  descriptor.primitive.stripIndexFormat = key.strip_index_format;
+  descriptor.primitive.frontFace = key.front_face;
+  descriptor.primitive.cullMode = key.cull_mode;
+  descriptor.primitive.unclippedDepth = key.unclipped_depth != 0;
+
+  wgpu::DepthStencilState depth_stencil{};
+  if (key.depth_and_color_used & 1) {
+    depth_stencil.format = key.depth_format;
+    depth_stencil.depthWriteEnabled =
+        key.depth_write ? wgpu::OptionalBool::True : wgpu::OptionalBool::False;
+    depth_stencil.depthCompare = key.depth_compare;
+    depth_stencil.stencilFront = key.stencil_front;
+    depth_stencil.stencilBack = key.stencil_back;
+    depth_stencil.stencilReadMask = key.stencil_enable ? key.stencil_read_mask : 0xFF;
+    depth_stencil.stencilWriteMask = key.stencil_enable ? key.stencil_write_mask : 0;
+    // Bias on lines and points is invalid in WebGPU.
+    if (key.topology == wgpu::PrimitiveTopology::TriangleList ||
+        key.topology == wgpu::PrimitiveTopology::TriangleStrip) {
+      depth_stencil.depthBias = key.depth_bias;
+      depth_stencil.depthBiasSlopeScale = key.depth_bias_slope_scale;
+    }
+    descriptor.depthStencil = &depth_stencil;
+  }
+
+  descriptor.multisample.count = key.sample_count;
+
+  wgpu::ColorTargetState targets[xenos::kMaxColorRenderTargets] = {};
+  wgpu::BlendState blends[xenos::kMaxColorRenderTargets] = {};
+  u32 target_count = 0;
+  for (u32 i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!(key.depth_and_color_used & (u32(2) << i))) {
+      targets[i].format = wgpu::TextureFormat::Undefined;
+      continue;
+    }
+    target_count = i + 1;
+    targets[i].format = key.color_formats[i];
+    targets[i].writeMask = static_cast<wgpu::ColorWriteMask>(key.targets[i].write_mask);
+    if (key.targets[i].blend_enable) {
+      blends[i].color = key.targets[i].color;
+      blends[i].alpha = key.targets[i].alpha;
+      targets[i].blend = &blends[i];
+    }
+  }
+  wgpu::FragmentState fragment{};
+  if (pixel_shader) {
+    fragment.module = pixel_shader->GetShaderModule();
+  } else {
+    fragment.module = empty_fragment_shader_;
+  }
+  fragment.entryPoint = "main";
+  fragment.targetCount = target_count;
+  fragment.targets = targets;
+  if (pixel_shader || target_count) {
+    descriptor.fragment = &fragment;
+  }
+
+  const wgpu::Device& error_device = device;
+  error_device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  wgpu::RenderPipeline pipeline = device.CreateRenderPipeline(&descriptor);
+  std::string error;
+  const wgpu::Instance& instance = command_processor_.GetProvider().GetInstance();
+  instance.WaitAny(error_device.PopErrorScope(
+                       wgpu::CallbackMode::WaitAnyOnly,
+                       [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                wgpu::StringView message) {
+                         if (type != wgpu::ErrorType::NoError) {
+                           error.assign(message.data, message.length);
+                         }
+                       }),
+                   UINT64_MAX);
+  if (!error.empty()) {
+    if (pipelines_failed_ < 16) {
+      REXGPU_WARN("WebGPU: render pipeline for shaders {:016X}/{:016X} rejected: {}",
+                  vertex_shader->GetShader().GetUcodeDataHash(),
+                  pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0, error);
+    }
+    return nullptr;
+  }
+  return pipeline;
 }
 
 }  // namespace rex::gpu::webgpu

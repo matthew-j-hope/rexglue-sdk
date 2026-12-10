@@ -1,0 +1,125 @@
+/**
+ * @file        gpu/xenos/webgpu/webgpu_render_target_cache.h
+ *
+ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
+ *              All rights reserved.
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
+#pragma once
+
+#include <array>
+#include <map>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include <webgpu/webgpu_cpp.h>
+
+#include "gpu/xenos/pipeline/render_target/cache.h"
+
+namespace rex::gpu::webgpu {
+
+class WebGPUCommandProcessor;
+
+/**
+ * Host render targets on the shared EDRAM ownership tracking. Each render target is a texture
+ * as wide as its EDRAM pitch.
+ *
+ * Not done yet: ownership transfers (a render target taking over EDRAM written through another
+ * one starts from its own old contents), the copy part of resolves and the pixel shader
+ * interlock path.
+ */
+class WebGPURenderTargetCache final : public RenderTargetCache {
+ public:
+  /** What a render pipeline must match in the render pass. */
+  struct RenderPassKey {
+    /** Bit 0 for depth, 1 + i for color target i. */
+    u32 depth_and_color_used = 0;
+    u32 sample_count = 1;
+    wgpu::TextureFormat depth_format = wgpu::TextureFormat::Undefined;
+    std::array<wgpu::TextureFormat, xenos::kMaxColorRenderTargets> color_formats{};
+    bool operator==(const RenderPassKey&) const = default;
+  };
+
+  class WebGPURenderTarget final : public RenderTarget {
+   public:
+    WebGPURenderTarget(RenderTargetKey key, wgpu::Texture texture, wgpu::TextureView view)
+        : RenderTarget(key), texture_(std::move(texture)), view_(std::move(view)) {}
+    const wgpu::Texture& GetTexture() const { return texture_; }
+    const wgpu::TextureView& GetView() const { return view_; }
+
+   private:
+    wgpu::Texture texture_;
+    wgpu::TextureView view_;
+  };
+
+  WebGPURenderTargetCache(WebGPUCommandProcessor& command_processor,
+                          const xenos::RegisterFile& register_file, const XenosSettings& settings,
+                          IPhysicalMemory& memory);
+  ~WebGPURenderTargetCache() override;
+
+  bool Initialize();
+  void Shutdown();
+
+  Path GetPath() const override { return Path::kHostRenderTargets; }
+
+  bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+              u32 normalized_color_mask, const Shader& vertex_shader) override;
+
+  /** Render targets of the last Update: depth first, then the color targets. */
+  const std::array<WebGPURenderTarget*, 1 + xenos::kMaxColorRenderTargets>&
+  GetLastUpdateRenderTargets() const {
+    return last_update_render_targets_;
+  }
+  const RenderPassKey& GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
+
+  /**
+   * Does the clear part of a resolve (the copy to memory is not done yet). Ends the open render
+   * pass.
+   */
+  void ResolveClear();
+  /** Clears requested by resolves, and those skipped (formats without blending, partially). */
+  u64 GetClearCount() const { return clear_count_; }
+  u64 GetClearSkippedCount() const { return clear_skipped_count_; }
+
+  static wgpu::TextureFormat GetColorFormat(xenos::ColorRenderTargetFormat format);
+  wgpu::TextureFormat GetDepthFormat(xenos::DepthRenderTargetFormat format) const;
+  /** The host has no 2x MSAA, so 2x render targets have 4 samples. */
+  static u32 GetSampleCount(xenos::MSAASamples msaa_samples) {
+    return msaa_samples == xenos::MSAASamples::k1X ? 1 : 4;
+  }
+
+ protected:
+  bool IsGammaFormatHostStorageSeparate() const override { return false; }
+  u32 GetMaxRenderTargetWidth() const override;
+  u32 GetMaxRenderTargetHeight() const override;
+  std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override;
+  bool IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat) const override {
+    return false;
+  }
+
+ private:
+  /** Clears a rectangle of a render target with a draw; the value comes from fixed state. */
+  void ClearRectangle(WebGPURenderTarget& render_target, const Transfer::Rectangle& rectangle,
+                      u64 guest_clear_value);
+  wgpu::RenderPipeline GetClearPipeline(wgpu::TextureFormat format, u32 sample_count,
+                                        bool is_depth);
+
+  WebGPUCommandProcessor& command_processor_;
+  IPhysicalMemory& memory_;
+  bool depth_float32_supported_ = false;
+  wgpu::ShaderModule clear_shader_;
+  wgpu::PipelineLayout clear_pipeline_layout_;
+  std::map<std::pair<u32, u32>, wgpu::RenderPipeline> clear_pipelines_;
+  std::vector<Transfer> clear_transfers_[2];
+  u64 clear_count_ = 0;
+  u64 clear_skipped_count_ = 0;
+  std::array<WebGPURenderTarget*, 1 + xenos::kMaxColorRenderTargets>
+      last_update_render_targets_{};
+  RenderPassKey last_update_render_pass_key_;
+};
+
+}  // namespace rex::gpu::webgpu

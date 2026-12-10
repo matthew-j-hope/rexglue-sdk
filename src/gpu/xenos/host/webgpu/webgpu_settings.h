@@ -35,6 +35,10 @@ class WebGPUSettings : public SettingOwner {
               "Every this many swaps, read the shared memory back and compare the valid pages "
               "with guest memory (debugging, slow); 0 disables",
               Range{0, 100000}, kInitOnly);
+  REX_SETTING(i32, present_render_target, 0,
+              "Debugging: present a render target instead of the front buffer: 1 the source of "
+              "the resolve into the front buffer, 2 the color target with the most draws in the frame",
+              Range{0, 2});
   REX_SETTING(bool, allow_present_mode_immediate, false,
               "Allow the immediate present mode (may tear) when gpu.vsync is off");
 };

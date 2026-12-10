@@ -23,6 +23,7 @@ set(REXGPU_XENOS_BASE_SOURCES
 # SPIR-V shader translation
 set(REXGPU_XENOS_SPIRV_SOURCES
     pipeline/shader/spirv_builder.cpp
+    pipeline/shader/spirv_system_constants.cpp
     pipeline/shader/spirv.cpp
     pipeline/shader/spirv_translator.cpp
     pipeline/shader/spirv_translator_alu.cpp
@@ -83,6 +84,7 @@ set(REXGPU_XENOS_WEBGPU_ALL
     webgpu/webgpu_shared_memory.cpp
     webgpu/webgpu_pipeline_cache.cpp
     webgpu/webgpu_primitive_processor.cpp
+    webgpu/webgpu_render_target_cache.cpp
     webgpu/webgpu_shader.cpp
     host/webgpu/webgpu_immediate_drawer.cpp
     host/webgpu/webgpu_presenter.cpp

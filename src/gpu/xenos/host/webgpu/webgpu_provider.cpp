@@ -196,6 +196,7 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
            wgpu::FeatureName::ClipDistances,
            wgpu::FeatureName::DualSourceBlending,
            wgpu::FeatureName::IndirectFirstInstance,
+           wgpu::FeatureName::Depth32FloatStencil8,
        }) {
     if (adapter.HasFeature(feature)) {
       features.push_back(feature);

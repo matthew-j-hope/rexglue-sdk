@@ -11,7 +11,9 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -21,24 +23,29 @@
 
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
+#include "gpu/xenos/pipeline/shader/spirv_translator.h"
+
+namespace rex::gpu {
+class Presenter;
+}  // namespace rex::gpu
 
 namespace rex::gpu::webgpu {
 
 class WebGPUPipelineCache;
 class WebGPUPrimitiveProcessor;
+class WebGPURenderTargetCache;
 class WebGPUProvider;
 class WebGPUSharedMemory;
 class WebGPUUploadBufferPool;
 
 /**
- * Runs PM4, fences, memory and register writes and interrupts like the null command processor.
+ * Runs PM4, fences, memory and register writes and interrupts like the null command processor,
+ * and draws into host render targets with pipelines of the translated guest shaders.
  *
- * Draws are processed up to shader translation (primitive processing, index and vertex buffer
- * uploads, translated shader modules); nothing is rasterized yet. Copies are skipped, and a swap presents the front buffer texture read
- * from guest memory and untiled on the CPU. Pipelines, render targets, resolves and textures
- * replace this step by step.
- *
- * Commands are recorded into one encoder and submitted at swaps and before waits.
+ * Textures are placeholders, resolves are skipped, and a swap presents the front buffer texture
+ * read from guest memory and untiled on the CPU (or, for debugging, the render target of the
+ * last resolve). Commands are recorded into one encoder and submitted at swaps and before waits;
+ * anything recorded outside a render pass ends the open render pass.
  */
 class WebGPUCommandProcessor final : public CommandProcessor {
  public:
@@ -53,8 +60,12 @@ class WebGPUCommandProcessor final : public CommandProcessor {
 
   const WebGPUProvider& GetProvider() const { return *provider_; }
   WebGPUUploadBufferPool& GetUploadBufferPool() { return *upload_buffer_pool_; }
-  /** Returns the open command encoder, opening one if needed. */
+  /**
+   * Returns the open command encoder for commands outside render passes, opening one if
+   * needed. Ends the open render pass.
+   */
   const wgpu::CommandEncoder& GetCommandEncoder();
+  void EndRenderPass();
   /** Submits the recorded commands, if any. */
   void Submit();
 
@@ -72,22 +83,79 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   /** Makes the shared memory hold the vertex buffers the draw reads. */
   bool RequestVertexBuffers(const Shader& vertex_shader);
 
+  const wgpu::CommandEncoder& EnsureCommandEncoder();
+  /** Opens a render pass for the render targets of the last update, unless it is open. */
+  bool EnsureRenderPass();
+
+  /**
+   * Writes the constant buffers of a draw into the constant pages and returns their bind group
+   * and dynamic offsets, ordered by binding.
+   */
+  bool UpdateConstants(const Shader& vertex_shader, const Shader* pixel_shader,
+                       wgpu::BindGroup& bind_group_out,
+                       u32 (&offsets_out)[SPIRVShaderTranslator::kConstantBufferCount]);
+  void FlushConstantsBeforeSubmit();
+
+  /** Uniform buffer the constants of one submission are written to, then uploaded at once. */
+  struct ConstantPage {
+    wgpu::Buffer buffer;
+    wgpu::BindGroup bind_group;
+    std::vector<u8> data;
+    size_t used = 0;
+  };
+  static constexpr size_t kConstantPageSize = size_t(4) << 20;
+  static constexpr u32 kFloatConstantsBindingSize = 256 * 4 * sizeof(f32);
+  static constexpr u32 kBoolLoopConstantsBindingSize = (8 + 32) * sizeof(u32);
+  static constexpr u32 kFetchConstantsBindingSize = 32 * 6 * sizeof(u32);
+
   /**
    * Reads the 2D texture of fetch constant 0, the front buffer of a swap, as RGBA8.
    *
    * @return False when the fetch constant is not a 2D texture in a supported format.
    */
   bool ReadFrontBuffer(u32& width_out, u32& height_out);
+  /** Debugging: reads back the top left of a color render target, converted to RGBA8. */
+  bool ReadRenderTargetRGBA8(const wgpu::Texture& texture, u32 width, u32 height,
+                             std::vector<u32>& pixels_out);
+  /** Debugging: reads back the top left 1280x720 of a render target and sums it up. */
+  std::string DescribeRenderTarget(const wgpu::Texture& texture);
+  /** Debugging: shows the color render target of the last resolve as the guest output. */
+  void PresentRenderTarget(Presenter& presenter, u32 frontbuffer_width, u32 frontbuffer_height);
 
   const WebGPUProvider* provider_ = nullptr;
   std::unique_ptr<WebGPUUploadBufferPool> upload_buffer_pool_;
   std::unique_ptr<WebGPUSharedMemory> shared_memory_;
   std::unique_ptr<WebGPUPrimitiveProcessor> primitive_processor_;
   std::unique_ptr<WebGPUPipelineCache> pipeline_cache_;
+  std::unique_ptr<WebGPURenderTargetCache> render_target_cache_;
   wgpu::CommandEncoder command_encoder_;
+  wgpu::RenderPassEncoder render_pass_;
+  /** Attachments of the open render pass: depth, then color. */
+  std::array<const void*, 1 + 4> render_pass_targets_{};
+  wgpu::RenderPipeline render_pass_pipeline_;
+  wgpu::BindGroup shared_memory_bind_group_;
+
+  SPIRVShaderTranslator::SystemConstants system_constants_;
+  std::vector<std::unique_ptr<ConstantPage>> constant_pages_;
+  size_t constant_page_current_ = 0;
+  /** Bytes last written for each constant buffer, to skip unchanged ones. */
+  std::vector<u8> constants_last_[SPIRVShaderTranslator::kConstantBufferCount];
+  u32 constants_offsets_[SPIRVShaderTranslator::kConstantBufferCount] = {};
+  /** False until the constants are in the current page for this submission. */
+  bool constants_valid_ = false;
+  std::vector<u8> constants_scratch_;
+
+  /** Color render target of the last resolve, for present_render_target. */
+  wgpu::Texture last_resolve_texture_;
+  std::vector<u32> present_pixels_;
+  /** Resolves of the current frame: destination base and color source. */
+  std::vector<std::pair<u32, wgpu::Texture>> frame_resolves_;
+  /** For present_render_target 2: draws into each color target 0 of the current frame. */
+  std::vector<std::pair<wgpu::Texture, u32>> frame_draw_targets_;
   u32 verify_shared_memory_interval_ = 0;
   u64 swap_count_ = 0;
   u64 draws_ready_ = 0;
+  u64 draws_pipeline_failed_ = 0;
   u64 draws_shader_failed_ = 0;
   u64 draws_unsupported_ = 0;
   u64 draws_memexport_skipped_ = 0;
