@@ -70,8 +70,19 @@ if (REXGLUE_GPU_D3D12)
   )
 endif ()
 
-set(REXGPU_XENOS_HOST_SOURCES host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp
-                              host/immediate_drawer.cpp host/presenter.cpp host/renderdoc_api.cpp
+set(REXGPU_XENOS_HOST_SOURCES
+    host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp host/frame_capture.cpp
+    host/immediate_drawer.cpp host/presenter.cpp host/renderdoc_api.cpp
+)
+
+# WebGPU driver (Dawn natively)
+set(REXGPU_XENOS_WEBGPU_ALL
+    webgpu/webgpu_xenos_graphics_driver.cpp
+    webgpu/webgpu_xenos_provider.cpp
+    webgpu/webgpu_command_processor.cpp
+    host/webgpu/webgpu_immediate_drawer.cpp
+    host/webgpu/webgpu_presenter.cpp
+    host/webgpu/webgpu_provider.cpp
 )
 
 set(REXGPU_XENOS_HOST_VULKAN_SOURCES
@@ -197,6 +208,17 @@ target_link_libraries(
           rex-vma
           rex-vulkan-headers
 )
+endif ()
+
+if (REXGLUE_GPU_WEBGPU)
+  rexgpu_xenos_library(
+    rexgpu-xenos-webgpu gpu-xenos-webgpu "ReXGlue Xenos GPU emulation on WebGPU"
+    ${REXGPU_XENOS_WEBGPU_ALL}
+  )
+  target_compile_definitions(rexgpu-xenos-webgpu PRIVATE REX_GPU_XENOS_STATIC)
+  target_link_libraries(
+    rexgpu-xenos-webgpu PRIVATE rexgpu-xenos-base rexgpu renderdoc xxHash::xxhash rex-dawn
+  )
 endif ()
 
 if (REXGLUE_GPU_D3D12)

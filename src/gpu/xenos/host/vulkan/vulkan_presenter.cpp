@@ -37,6 +37,7 @@
 #include <rex/utility.h>
 #endif
 
+#include "gpu/xenos/host/frame_capture.h"
 #include "gpu/xenos/host/present_policy.h"
 
 namespace rex {
@@ -49,30 +50,6 @@ namespace shaders {
 #include "../shaders/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
 }  // namespace shaders
 
-namespace {
-std::string CaptureEnvironment(const char* name) {
-#if REX_PLATFORM_WIN32
-  char* value = nullptr;
-  size_t length = 0;
-  if (_dupenv_s(&value, &length, name) == 0 && value) {
-    std::string result(value);
-    free(value);
-    return result;
-  }
-  return {};
-#else
-  const char* value = std::getenv(name);
-  return value ? std::string(value) : std::string();
-#endif
-}
-std::string CapturePrefix() {
-  return CaptureEnvironment("KP_CAPTURE");
-}
-int CaptureInt(const char* name, int fallback) {
-  const std::string value = CaptureEnvironment(name);
-  return value.empty() ? fallback : std::atoi(value.c_str());
-}
-}  // namespace
 
 VulkanPresenter::PaintContext::Submission::~Submission() {
   const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
@@ -1323,25 +1300,15 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
 
   dfn.vkCmdEndRenderPass(draw_command_buffer);
 
-  // Optional frame capture, enabled by KP_CAPTURE=<prefix>. Writes raw BGRA frames.
-  static const std::string capture_prefix = CapturePrefix();
-  static const int capture_every = CaptureInt("KP_CAPTURE_EVERY", 60);
-  static const int capture_max = CaptureInt("KP_CAPTURE_MAX", 8);
-  static const int capture_start = CaptureInt("KP_CAPTURE_START", 0);
-  static u32 capture_frame = 0;
-  static int capture_written = 0;
+  // Optional frame capture, enabled by KP_CAPTURE=<prefix> (frame_capture.h).
   VkBuffer capture_buffer = VK_NULL_HANDLE;
   VkDeviceMemory capture_memory = VK_NULL_HANDLE;
   const u32 capture_width = paint_context_.swapchain_extent.width;
   const u32 capture_height = paint_context_.swapchain_extent.height;
+  const bool capture_due = FrameCapture::Get().BeginFrame();
   const bool capture_this_frame =
-      !capture_prefix.empty() && capture_written < capture_max && capture_every > 0 && capture_width &&
-      capture_height && swapchain_image_pass_begun &&
-      capture_frame >= static_cast<u32>(capture_start) &&
-      ((capture_frame - static_cast<u32>(capture_start)) % static_cast<u32>(capture_every)) == 0;
-  ++capture_frame;
+      capture_due && capture_width && capture_height && swapchain_image_pass_begun;
   if (capture_this_frame) {
-    std::fprintf(stderr, "[capture] trigger frame %u\n", capture_frame);
     VkBufferCreateInfo capture_buffer_info{};
     capture_buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     capture_buffer_info.size = static_cast<VkDeviceSize>(capture_width) * capture_height * 4;
@@ -1483,16 +1450,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
     std::fprintf(stderr, "[capture] awaited\n");
     void* capture_data = nullptr;
     if (dfn.vkMapMemory(device, capture_memory, 0, VK_WHOLE_SIZE, 0, &capture_data) == VK_SUCCESS) {
-      std::ofstream capture_file(
-          capture_prefix + "_" + std::to_string(capture_written) + ".raw", std::ios::binary);
-      capture_file.write(static_cast<const char*>(capture_data),
-                         static_cast<std::streamsize>(capture_width) * capture_height * 4);
+      FrameCapture::Get().Write(capture_data, capture_width, capture_height, capture_width * 4);
       dfn.vkUnmapMemory(device, capture_memory);
     }
-    std::fprintf(stderr, "[capture] wrote %d\n", capture_written);
     dfn.vkDestroyBuffer(device, capture_buffer, nullptr);
     dfn.vkFreeMemory(device, capture_memory, nullptr);
-    ++capture_written;
   }
   switch (present_result) {
     case VK_SUCCESS:

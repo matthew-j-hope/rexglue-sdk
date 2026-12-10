@@ -365,6 +365,7 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
       rexgpu-xenos-null
       rexgpu-xenos-vulkan
       rexgpu-xenos-d3d12
+      rexgpu-xenos-webgpu
       rexapu-sdl3
       rexhid-sdl3
       rexui-sdl3
@@ -382,6 +383,7 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
       rex::gpu-xenos-null
       rex::gpu-xenos-vulkan
       rex::gpu-xenos-d3d12
+      rex::gpu-xenos-webgpu
       rex::apu-sdl3
       rex::hid-sdl3
       rex::ui-sdl3

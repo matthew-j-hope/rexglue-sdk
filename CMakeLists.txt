@@ -59,6 +59,15 @@ option(REXGLUE_VERIFY_HEADERS "Create the CMake targets that compile each public
 
 set(REXGLUE_GPU_D3D12 OFF)
 
+# The WebGPU Xenos driver on Dawn. Native Windows only for now: the web build joins it with
+# emdawnwebgpu later.
+if (WIN32 AND NOT EMSCRIPTEN)
+  set(_rexglue_webgpu_default ON)
+else ()
+  set(_rexglue_webgpu_default OFF)
+endif ()
+option(REXGLUE_GPU_WEBGPU "Build the WebGPU Xenos driver on Dawn" ${_rexglue_webgpu_default})
+
 # WebAssembly (Emscripten). The SDK libraries are static there, and the module libraries register
 # themselves in the host binary instead of loading as DLLs (REX_STATIC_MODULES). The codegen tool
 # and the Vulkan backend are not built: a web build of a project takes the code the native tool
@@ -305,6 +314,9 @@ endif ()
 
 # Third party dependencies (vendored sources only)
 add_subdirectory(thirdparty)
+if (REXGLUE_GPU_WEBGPU)
+  include(cmake/rexglue_dawn.cmake)
+endif ()
 
 # ThreadSanitizer covers SDK targets only, vendored shared libraries do not link its runtime
 if (REXGLUE_ENABLE_TSAN)
@@ -372,7 +384,7 @@ message(STATUS "  Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSIO
 message(STATUS "  Configurations: ${CMAKE_CONFIGURATION_TYPES}")
 message(STATUS "  Output Dir: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 message(STATUS "  C++ Standard: C++${CMAKE_CXX_STANDARD}")
-message(STATUS "  GPU: D3D12=${REXGLUE_GPU_D3D12} Vulkan=ON")
+message(STATUS "  GPU: D3D12=${REXGLUE_GPU_D3D12} Vulkan=ON WebGPU=${REXGLUE_GPU_WEBGPU}")
 message(STATUS "  Tracy: ${REXGLUE_ENABLE_TRACY}")
 message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
 message(STATUS "===========================================")
