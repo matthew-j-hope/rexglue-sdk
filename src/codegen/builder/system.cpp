@@ -190,7 +190,7 @@ bool Build<PPC_INST_DCBZL>(BuilderContext& ctx) {
   if (ctx.insn.operands[0] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[0]));
   ctx.Println("{}.u32) & ~127;", ctx.R(ctx.insn.operands[1]));
-  ctx.Println("\tmemset((void*)REX_RAW_ADDR({}), 0, 128);", ctx.EA());
+  ctx.Println("\tmemset((void*)REX_STORE_ADDR({}, 128), 0, 128);", ctx.EA());
   return true;
 }
 

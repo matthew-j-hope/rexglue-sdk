@@ -1,0 +1,129 @@
+#include <rex/ppc/guest_memory.h>
+
+#ifndef REX_PHYSICAL_OFFSET_IN_CODE
+#error "REX_PHYSICAL_OFFSET_IN_CODE comes from rex::base, link the target to rex::sdk"
+#endif
+#if REX_PHYSICAL_OFFSET_IN_CODE
+#define REX_PHYS_HOST_OFFSET(addr) ((static_cast<u32>(addr) >= 0xE0000000u) ? 0x1000u : 0u)
+#else
+#define REX_PHYS_HOST_OFFSET(addr) 0u
+#endif
+
+// REX_GUEST_MEMORY_FOLDED comes from the REXGLUE_RECOMP_GUEST_MEMORY setting. With it, the
+// 0xC0000000 and 0xE0000000 views fold onto the one copy of physical memory at 0xA0000000 and
+// stores mark the physical dirty-page map (rex/ppc/guest_memory.h).
+#ifndef REX_GUEST_MEMORY_FOLDED
+#define REX_GUEST_MEMORY_FOLDED 0
+#endif
+
+#if REX_GUEST_MEMORY_FOLDED
+#define REX_RAW_ADDR(x) (base + ::rex::ppc::FoldGuestAddress(static_cast<u32>(x)))
+#define REX_STORE_ADDR(x, size) ::rex::ppc::FoldedStoreAddress(base, static_cast<u32>(x), (size))
+#else
+#define REX_RAW_ADDR(x) (base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x))
+#define REX_STORE_ADDR(x, size) REX_RAW_ADDR(x)
+#endif
+
+#define REX_LOAD_U8(x) (*reinterpret_cast<volatile u8*>(REX_RAW_ADDR(x)))
+#define REX_LOAD_U16(x) __builtin_bswap16(*reinterpret_cast<volatile u16*>(REX_RAW_ADDR(x)))
+#define REX_LOAD_U32(x) __builtin_bswap32(*reinterpret_cast<volatile u32*>(REX_RAW_ADDR(x)))
+#define REX_LOAD_U64(x) __builtin_bswap64(*reinterpret_cast<volatile u64*>(REX_RAW_ADDR(x)))
+#define REX_LOAD_STRING(x, len) std::string_view(reinterpret_cast<const char*>(REX_RAW_ADDR(x)), (len))
+
+#define REX_STORE_U8(x, y) (*reinterpret_cast<volatile u8*>(REX_STORE_ADDR(x, 1)) = (y))
+#define REX_STORE_U16(x, y) (*reinterpret_cast<volatile u16*>(REX_STORE_ADDR(x, 2)) = __builtin_bswap16(y))
+#define REX_STORE_U32(x, y) (*reinterpret_cast<volatile u32*>(REX_STORE_ADDR(x, 4)) = __builtin_bswap32(y))
+#define REX_STORE_U64(x, y) (*reinterpret_cast<volatile u64*>(REX_STORE_ADDR(x, 8)) = __builtin_bswap64(y))
+
+{% include "codegen/_stack_access.inja" %}
+
+
+#define REX_GPU_LOAD32(addr) rex::ppc::detail::mmio_slots[0].read(rex::ppc::detail::mmio_slots[0].context, (addr))
+#define REX_GPU_STORE32(addr, val) \
+  rex::ppc::detail::mmio_slots[0].write(rex::ppc::detail::mmio_slots[0].context, (addr), static_cast<u32>(val))
+#define REX_APU_LOAD32(addr) rex::ppc::detail::mmio_slots[1].read(rex::ppc::detail::mmio_slots[1].context, (addr))
+#define REX_APU_STORE32(addr, val) \
+  rex::ppc::detail::mmio_slots[1].write(rex::ppc::detail::mmio_slots[1].context, (addr), static_cast<u32>(val))
+
+#define REX_MM_STORE_U8(addr, val)                                                  \
+  do {                                                                              \
+    u32 _mmio_addr = (addr);                                                        \
+    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {                                 \
+      rex::ppc::MMIONarrowStore(_mmio_addr, 1);                                     \
+    } else {                                                                        \
+      *reinterpret_cast<volatile u8*>(REX_STORE_ADDR(_mmio_addr, 1)) = (val);       \
+    }                                                                               \
+  } while (0)
+
+#define REX_MM_STORE_U16(addr, val)                                                 \
+  do {                                                                              \
+    u32 _mmio_addr = (addr);                                                        \
+    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {                                 \
+      rex::ppc::MMIONarrowStore(_mmio_addr, 2);                                     \
+    } else {                                                                        \
+      *reinterpret_cast<volatile u16*>(REX_STORE_ADDR(_mmio_addr, 2)) =             \
+          __builtin_bswap16(val);                                                   \
+    }                                                                               \
+  } while (0)
+
+#define REX_MM_STORE_U32(addr, val)                                                 \
+  do {                                                                              \
+    u32 _mmio_addr = (addr);                                                        \
+    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {                                 \
+      rex::ppc::MMIOStore32(_mmio_addr, static_cast<u32>(val));                     \
+    } else {                                                                        \
+      *reinterpret_cast<volatile u32*>(REX_STORE_ADDR(_mmio_addr, 4)) =             \
+          __builtin_bswap32(val);                                                   \
+    }                                                                               \
+  } while (0)
+
+#define REX_MM_STORE_U64(addr, val)                                                 \
+  do {                                                                              \
+    u32 _mmio_addr = (addr);                                                        \
+    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {                                 \
+      u64 _mmio_value = static_cast<u64>(val);                                      \
+      rex::ppc::MMIOStore32(_mmio_addr, static_cast<u32>(_mmio_value >> 32));       \
+      rex::ppc::MMIOStore32(_mmio_addr + 4, static_cast<u32>(_mmio_value));         \
+    } else {                                                                        \
+      *reinterpret_cast<volatile u64*>(REX_STORE_ADDR(_mmio_addr, 8)) =             \
+          __builtin_bswap64(val);                                                   \
+    }                                                                               \
+  } while (0)
+
+#define REX_MM_LOAD_U8(addr)                                                        \
+  ({                                                                                \
+    u32 _mmio_addr = (addr);                                                        \
+    rex::ppc::IsMMIOBlockAddress(_mmio_addr)                                        \
+        ? rex::ppc::MMIOLoad8(_mmio_addr)                                           \
+        : *reinterpret_cast<volatile u8*>(REX_RAW_ADDR(_mmio_addr));                \
+  })
+
+#define REX_MM_LOAD_U16(addr)                                                       \
+  ({                                                                                \
+    u32 _mmio_addr = (addr);                                                        \
+    rex::ppc::IsMMIOBlockAddress(_mmio_addr)                                        \
+        ? rex::ppc::MMIOLoad16(_mmio_addr)                                          \
+        : __builtin_bswap16(*reinterpret_cast<volatile u16*>(REX_RAW_ADDR(_mmio_addr))); \
+  })
+
+#define REX_MM_LOAD_U32(addr)                                                       \
+  ({                                                                                \
+    u32 _mmio_addr = (addr);                                                        \
+    rex::ppc::IsMMIOBlockAddress(_mmio_addr)                                        \
+        ? rex::ppc::MMIOLoad32(_mmio_addr)                                          \
+        : __builtin_bswap32(*reinterpret_cast<volatile u32*>(REX_RAW_ADDR(_mmio_addr))); \
+  })
+
+#define REX_MM_LOAD_U64(addr)                                                       \
+  ({                                                                                \
+    u32 _mmio_addr = (addr);                                                        \
+    u64 _mmio_value;                                                                \
+    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {                                 \
+      u64 _mmio_high = rex::ppc::MMIOLoad32(_mmio_addr);                            \
+      _mmio_value = (_mmio_high << 32) | rex::ppc::MMIOLoad32(_mmio_addr + 4);      \
+    } else {                                                                        \
+      _mmio_value = __builtin_bswap64(*reinterpret_cast<volatile u64*>(REX_RAW_ADDR(_mmio_addr))); \
+    }                                                                               \
+    _mmio_value;                                                                    \
+  })
+

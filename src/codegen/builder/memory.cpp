@@ -78,11 +78,11 @@ void EmitAtomicStoreConditional(BuilderContext& ctx, const char* ptr_type, const
   ctx.Println("\t{}.lt = 0;", ctx.CR(0));
   ctx.Println("\t{}.gt = 0;", ctx.CR(0));
   ctx.Println(
-      "\t{}.eq = reinterpret_cast<std::atomic<{}>*>(REX_RAW_ADDR({}))"
+      "\t{}.eq = reinterpret_cast<std::atomic<{}>*>(REX_STORE_ADDR({}, sizeof({})))"
       "->compare_exchange_strong({}.{}, {}({}.{}), "
       "std::memory_order_acq_rel, std::memory_order_acquire);",
-      ctx.CR(0), ptr_type, ctx.EA(), ctx.Reserved(), field, bswap_func, ctx.R(ctx.insn.operands[0]),
-      field);
+      ctx.CR(0), ptr_type, ctx.EA(), ptr_type, ctx.Reserved(), field, bswap_func,
+      ctx.R(ctx.insn.operands[0]), field);
 }
 
 /** Emits a D-form sign extending load, `rD = sign_extend(LOAD(rA + d))`. */
@@ -766,8 +766,8 @@ bool Build<PPC_INST_STVLX>(BuilderContext& ctx) {
         ctx.Print("{}.u32 + ", ctx.R(ctx.next->operands[1]));
       ctx.Println("{}.u32;", ctx.R(ctx.next->operands[2]));
       ctx.Println(
-          "\trex::ppc::simd::StoreVectorPair(REX_RAW_ADDR({}), {}, REX_RAW_ADDR({}.u32 & ~0xF), "
-          "{}.u32, simde_mm_load_si128((simde__m128i*){}.u8));",
+          "\trex::ppc::simd::StoreVectorPair(REX_STORE_ADDR({}, 16), {}, "
+          "REX_STORE_ADDR({}.u32 & ~0xF, 16), {}.u32, simde_mm_load_si128((simde__m128i*){}.u8));",
           ctx.EA(), ctx.EA(), ctx.Temp(), ctx.Temp(), ctx.V(ctx.insn.operands[0]));
       return true;
     }
@@ -776,7 +776,7 @@ bool Build<PPC_INST_STVLX>(BuilderContext& ctx) {
   EmitVectorEA(ctx);
 
   ctx.Println(
-      "\trex::ppc::simd::StoreVectorLeft(REX_RAW_ADDR({}), {}, "
+      "\trex::ppc::simd::StoreVectorLeft(REX_STORE_ADDR({}, 16), {}, "
       "simde_mm_load_si128((simde__m128i*){}.u8));",
       ctx.EA(), ctx.EA(), ctx.V(ctx.insn.operands[0]));
   return true;
@@ -787,7 +787,7 @@ bool Build<PPC_INST_STVRX>(BuilderContext& ctx) {
   EmitVectorEA(ctx);
 
   ctx.Println(
-      "\trex::ppc::simd::StoreVectorRight(REX_RAW_ADDR({} & ~0xF), {}, "
+      "\trex::ppc::simd::StoreVectorRight(REX_STORE_ADDR({} & ~0xF, 16), {}, "
       "simde_mm_load_si128((simde__m128i*){}.u8));",
       ctx.EA(), ctx.EA(), ctx.V(ctx.insn.operands[0]));
   return true;
@@ -797,7 +797,7 @@ template <>
 bool Build<PPC_INST_STVX>(BuilderContext& ctx) {
   EmitVectorEA(ctx, "0xF");
   ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*)REX_RAW_ADDR({}), "
+      "\tsimde_mm_store_si128((simde__m128i*)REX_STORE_ADDR({}, 16), "
       "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), "
       "simde_mm_load_si128((simde__m128i*)kVectorMaskL)));",
       ctx.EA(), ctx.V(ctx.insn.operands[0]));

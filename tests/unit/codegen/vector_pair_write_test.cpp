@@ -68,7 +68,7 @@ REX_TEST_CASE("stvlx followed by stvrx of the same vector writes the pair at onc
   CHECK(Count(tree, "StoreVectorPair(") == 1);
   CHECK_FALSE(Has(tree, "StoreVectorLeft("));
   CHECK_FALSE(Has(tree, "StoreVectorRight("));
-  CHECK(Has(tree, "REX_RAW_ADDR(temp.u32 & ~0xF), temp.u32"));
+  CHECK(Has(tree, "REX_STORE_ADDR(temp.u32 & ~0xF, 16), temp.u32"));
 }
 
 REX_TEST_CASE("stvlx followed by stvrx of another vector keeps two writes", "[codegen][vector]") {

@@ -103,6 +103,27 @@ struct FPSCRPlatform {
   static constexpr void InitHostExceptions(u32& csr) noexcept { csr &= ~kExceptionMask; }
 };
 
+#elif defined(__wasm__)
+
+/**
+ * WebAssembly has no floating point control register: rounding is always to nearest and
+ * denormals are kept. The guest FPSCR is still tracked, it just does not reach the host.
+ */
+struct FPSCRPlatform {
+  static constexpr size_t kRoundShift = 13;
+  static constexpr size_t kRoundMaskVal = 3 << kRoundShift;
+  static constexpr size_t kFlushMask = 0;
+  static constexpr size_t kGuestToHost[] = {0 << kRoundShift, 1 << kRoundShift, 2 << kRoundShift,
+                                            3 << kRoundShift};
+  static constexpr u32 kHostToGuest[] = {0, 1, 2, 3};
+  static constexpr u32 kExceptionMask = 0;
+  static constexpr u32 kExceptionsMasked = 0;
+  static inline u32 GetCSR() noexcept { return csr_; }
+  static inline void SetCSR(u32 csr) noexcept { csr_ = csr; }
+  static constexpr void InitHostExceptions(u32&) noexcept {}
+  static inline thread_local u32 csr_ = 0;
+};
+
 #else
 #error "Missing implementation for FPSCR."
 #endif
@@ -193,7 +214,14 @@ struct CRRegister {
    * @param imm The sign mask that sets lt.
    */
   void SetFromMask(simde__m128 mask, int imm) noexcept {
+#if defined(__wasm__)
+    // simde__m128 and simde__m128i are both v128_t here, so one overload serves both. Compare
+    // results fill whole lanes, so a 4-lane mask (imm 0xF) can be read as float lanes.
+    int m = imm <= 0xF ? simde_mm_movemask_ps(mask)
+                       : simde_mm_movemask_epi8(simde_mm_castps_si128(mask));
+#else
     int m = simde_mm_movemask_ps(mask);
+#endif
     lt = m == imm;
     gt = 0;
     eq = m == 0;
@@ -207,6 +235,7 @@ struct CRRegister {
    * @param mask The vector whose 16 byte sign bits are tested.
    * @param imm The sign mask that sets lt.
    */
+#if !defined(__wasm__)
   void SetFromMask(simde__m128i mask, int imm) noexcept {
     int m = simde_mm_movemask_epi8(mask);
     lt = m == imm;
@@ -214,6 +243,7 @@ struct CRRegister {
     eq = m == 0;
     so = 0;
   }
+#endif
 };
 
 union alignas(0x10) VRegister {

@@ -24,6 +24,10 @@
 #elif defined(__ANDROID__)
 #define REX_PLATFORM_ANDROID 1
 #define REX_PLATFORM_LINUX 1
+#elif defined(__EMSCRIPTEN__)
+// WebAssembly: POSIX-like, one flat memory without page protection or aliasing.
+#define REX_PLATFORM_EMSCRIPTEN 1
+#define REX_PLATFORM_LINUX 1
 #elif defined(__gnu_linux__)
 #define REX_PLATFORM_GNU_LINUX 1
 #define REX_PLATFORM_LINUX 1
@@ -49,6 +53,9 @@
 #endif
 #ifndef REX_PLATFORM_LINUX
 #define REX_PLATFORM_LINUX 0
+#endif
+#ifndef REX_PLATFORM_EMSCRIPTEN
+#define REX_PLATFORM_EMSCRIPTEN 0
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)

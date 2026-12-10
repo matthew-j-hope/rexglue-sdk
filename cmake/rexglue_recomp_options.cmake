@@ -20,6 +20,19 @@ per configuration defaults, or O0 to O3)"
 per configuration defaults, line-tables-only, full or none)"
   )
   set_property(CACHE REXGLUE_RECOMP_DEBUG_INFO PROPERTY STRINGS "" line-tables-only full none)
+  # WebAssembly has one flat memory and cannot alias the physical memory views.
+  if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+    set(_rexglue_guest_memory_default folded)
+  else ()
+    set(_rexglue_guest_memory_default mapped)
+  endif ()
+  set(REXGLUE_RECOMP_GUEST_MEMORY
+      "${_rexglue_guest_memory_default}"
+      CACHE STRING "Guest memory layout of generated code: mapped (the 0xA0000000, 0xC0000000 and \
+0xE0000000 views are host mappings) or folded (one copy of physical memory at 0xA0000000, the other \
+views folded onto it in code, stores mark the physical dirty-page map)"
+  )
+  set_property(CACHE REXGLUE_RECOMP_GUEST_MEMORY PROPERTY STRINGS mapped folded)
 endfunction ()
 
 # Resolves the optimization and the debug info level of one configuration from the settings and
@@ -84,6 +97,8 @@ endfunction ()
 # wrapped in $<CONFIG:...>, so one configure serves a multi-config generator.
 # The cache variables REXGLUE_RECOMP_OPTIMIZATION (empty, O0, O1, O2 or O3) and
 # REXGLUE_RECOMP_DEBUG_INFO (empty, line-tables-only, full or none) apply to every configuration.
+# REXGLUE_RECOMP_GUEST_MEMORY (mapped or folded, folded by default for Emscripten) sets
+# REX_GUEST_MEMORY_FOLDED, the address translation of the load and store macros.
 # With nothing set the defaults are
 #   Debug           O1                   line-tables-only
 #   Release         build type flags     none
@@ -102,6 +117,15 @@ function (rexglue_recomp_options options_var optimized_var)
   endif ()
 
   rexglue_recomp_declare_settings()
+  if (REXGLUE_RECOMP_GUEST_MEMORY STREQUAL "folded")
+    list(APPEND options -DREX_GUEST_MEMORY_FOLDED=1)
+  elseif (REXGLUE_RECOMP_GUEST_MEMORY STREQUAL "mapped")
+    list(APPEND options -DREX_GUEST_MEMORY_FOLDED=0)
+  else ()
+    message(FATAL_ERROR "REXGLUE_RECOMP_GUEST_MEMORY must be mapped or folded "
+                        "(got '${REXGLUE_RECOMP_GUEST_MEMORY}')"
+    )
+  endif ()
 
   set(optimized OFF)
   foreach (config IN LISTS recomp_configs)
