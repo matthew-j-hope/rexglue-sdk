@@ -1,10 +1,12 @@
 #include "filesystem/host_file.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <string>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -229,6 +231,19 @@ std::vector<HostFileStat> HostList(const std::filesystem::path& path) {
     result.push_back(FromStat(entry->d_name, st));
   }
   closedir(dir);
+  // readdir order is the file system's own (hash order on ext4, creation order in the browser's
+  // OPFS). Titles can depend on the order a folder lists in, so list as NTFS does on Windows:
+  // by name, ignoring ASCII case.
+  std::ranges::sort(result, [](const HostFileStat& a, const HostFileStat& b) {
+    const std::string left = a.name.string();
+    const std::string right = b.name.string();
+    return std::ranges::lexicographical_compare(left, right, [](char x, char y) {
+      const auto upper = [](char c) {
+        return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
+      };
+      return static_cast<unsigned char>(upper(x)) < static_cast<unsigned char>(upper(y));
+    });
+  });
   return result;
 }
 
