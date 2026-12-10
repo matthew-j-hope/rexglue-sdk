@@ -15,19 +15,28 @@
 #include <unordered_map>
 #include <vector>
 
+#include <webgpu/webgpu_cpp.h>
+
+#include <rex/string/text.h>
+
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
 
 namespace rex::gpu::webgpu {
 
 class WebGPUProvider;
+class WebGPUSharedMemory;
+class WebGPUUploadBufferPool;
 
 /**
  * Runs PM4, fences, memory and register writes and interrupts like the null command processor.
  *
- * First light: draws and copies are skipped, and a swap presents the front buffer texture read
- * from guest memory and untiled on the CPU. The draw path (shared memory, pipelines, render
- * targets, resolves, textures) replaces this step by step.
+ * Draws so far only make the shared memory upload what they read (index and vertex buffers);
+ * nothing is rasterized. Copies are skipped, and a swap presents the front buffer texture read
+ * from guest memory and untiled on the CPU. Pipelines, render targets, resolves and textures
+ * replace this step by step.
+ *
+ * Commands are recorded into one encoder and submitted at swaps and before waits.
  */
 class WebGPUCommandProcessor final : public CommandProcessor {
  public:
@@ -37,6 +46,15 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   ~WebGPUCommandProcessor() override;
 
   void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
+  void ClearCaches() override;
+  void InvalidateGPUMemory() override;
+
+  const WebGPUProvider& GetProvider() const { return *provider_; }
+  WebGPUUploadBufferPool& GetUploadBufferPool() { return *upload_buffer_pool_; }
+  /** Returns the open command encoder, opening one if needed. */
+  const wgpu::CommandEncoder& GetCommandEncoder();
+  /** Submits the recorded commands, if any. */
+  void Submit();
 
  protected:
   bool SetupContext() override;
@@ -46,8 +64,12 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   bool IssueDraw(xenos::PrimitiveType prim_type, u32 index_count, IndexBuffer* index_buffer_info,
                  bool major_mode_explicit) override;
   bool IssueCopy() override;
+  void PrepareForWait() override;
 
  private:
+  /** Makes the shared memory hold what the draw reads. */
+  bool RequestDrawRanges(IndexBuffer* index_buffer_info);
+
   /**
    * Reads the 2D texture of fetch constant 0, the front buffer of a swap, as RGBA8.
    *
@@ -56,6 +78,12 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   bool ReadFrontBuffer(u32& width_out, u32& height_out);
 
   const WebGPUProvider* provider_ = nullptr;
+  std::unique_ptr<WebGPUUploadBufferPool> upload_buffer_pool_;
+  std::unique_ptr<WebGPUSharedMemory> shared_memory_;
+  wgpu::CommandEncoder command_encoder_;
+  string::StringBuffer ucode_disasm_buffer_;
+  u32 verify_shared_memory_interval_ = 0;
+  u64 swap_count_ = 0;
   std::unordered_map<u64, std::unique_ptr<Shader>> shaders_;
   std::vector<u32> front_buffer_rgba8_;
 };

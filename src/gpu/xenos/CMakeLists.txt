@@ -80,9 +80,11 @@ set(REXGPU_XENOS_WEBGPU_ALL
     webgpu/webgpu_xenos_graphics_driver.cpp
     webgpu/webgpu_xenos_provider.cpp
     webgpu/webgpu_command_processor.cpp
+    webgpu/webgpu_shared_memory.cpp
     host/webgpu/webgpu_immediate_drawer.cpp
     host/webgpu/webgpu_presenter.cpp
     host/webgpu/webgpu_provider.cpp
+    host/webgpu/webgpu_upload_buffer_pool.cpp
 )
 
 set(REXGPU_XENOS_HOST_VULKAN_SOURCES

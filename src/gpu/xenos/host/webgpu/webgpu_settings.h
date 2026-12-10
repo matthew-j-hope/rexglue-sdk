@@ -31,6 +31,10 @@ class WebGPUSettings : public SettingOwner {
               "Compile D3D12 shaders with DXC, which needs dxcompiler.dll and dxil.dll next to the "
               "executable; FXC otherwise",
               kInitOnly);
+  REX_SETTING(i32, verify_shared_memory, 0,
+              "Every this many swaps, read the shared memory back and compare the valid pages "
+              "with guest memory (debugging, slow); 0 disables",
+              Range{0, 100000}, kInitOnly);
   REX_SETTING(bool, allow_present_mode_immediate, false,
               "Allow the immediate present mode (may tear) when gpu.vsync is off");
 };

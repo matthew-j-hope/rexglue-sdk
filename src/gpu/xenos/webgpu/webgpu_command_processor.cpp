@@ -19,13 +19,18 @@
 #endif
 #include <xxhash.h>
 
+#include <rex/bit.h>
 #include <rex/logging/log_category.h>
+#include <rex/math.h>
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/texture.h>
 
 #include "gpu/xenos/host/present_policy.h"
 #include "gpu/xenos/host/webgpu/webgpu_presenter.h"
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
+#include "gpu/xenos/host/webgpu/webgpu_settings.h"
+#include "gpu/xenos/host/webgpu/webgpu_upload_buffer_pool.h"
+#include "gpu/xenos/webgpu/webgpu_shared_memory.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 
 namespace rex::gpu::webgpu {
@@ -61,15 +66,68 @@ bool WebGPUCommandProcessor::SetupContext() {
     REXGPU_ERROR("WebGPU: no provider for the command processor");
     return false;
   }
+  upload_buffer_pool_ = std::make_unique<WebGPUUploadBufferPool>(*provider_);
+  shared_memory_ = std::make_unique<WebGPUSharedMemory>(*this, physical_memory_, write_watch_);
+  if (!shared_memory_->Initialize()) {
+    REXGPU_ERROR("WebGPU: failed to initialize the shared memory");
+    return false;
+  }
+  verify_shared_memory_interval_ =
+      static_cast<u32>(std::max(0, provider_->GetSettings().verify_shared_memory.Get()));
+  shared_memory_->SetRecordUploads(verify_shared_memory_interval_ != 0);
+  REXGPU_INFO("WebGPU: shared memory is a {} MB buffer", SharedMemory::kBufferSize >> 20);
   return true;
 }
 
 void WebGPUCommandProcessor::ShutdownContext() {
   if (provider_) {
+    Submit();
     provider_->WaitForIdle();
   }
+  shared_memory_.reset();
+  command_encoder_ = nullptr;
+  upload_buffer_pool_.reset();
   shaders_.clear();
   provider_ = nullptr;
+}
+
+void WebGPUCommandProcessor::ClearCaches() {
+  CommandProcessor::ClearCaches();
+  if (shared_memory_) {
+    shared_memory_->ClearCache();
+  }
+}
+
+void WebGPUCommandProcessor::InvalidateGPUMemory() {
+  if (shared_memory_) {
+    shared_memory_->InvalidateAllPages();
+  }
+}
+
+const wgpu::CommandEncoder& WebGPUCommandProcessor::GetCommandEncoder() {
+  if (!command_encoder_) {
+    command_encoder_ = provider_->GetDevice().CreateCommandEncoder();
+  }
+  return command_encoder_;
+}
+
+void WebGPUCommandProcessor::Submit() {
+  if (!command_encoder_) {
+    return;
+  }
+  // The staging pages must be unmapped before the copies from them run.
+  upload_buffer_pool_->FlushBeforeSubmit();
+  wgpu::CommandBuffer commands = command_encoder_.Finish();
+  command_encoder_ = nullptr;
+  provider_->GetQueue().Submit(1, &commands);
+}
+
+void WebGPUCommandProcessor::PrepareForWait() {
+  // The guest may wait on work that reads what was uploaded; send it before sleeping.
+  if (provider_) {
+    Submit();
+  }
+  CommandProcessor::PrepareForWait();
 }
 
 Shader* WebGPUCommandProcessor::LoadShader(xenos::ShaderType shader_type, u32,
@@ -82,7 +140,51 @@ Shader* WebGPUCommandProcessor::LoadShader(xenos::ShaderType shader_type, u32,
   return it->second.get();
 }
 
-bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, bool) {
+bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer* index_buffer_info,
+                                       bool) {
+  if (!shared_memory_) {
+    return true;
+  }
+  return RequestDrawRanges(index_buffer_info);
+}
+
+bool WebGPUCommandProcessor::RequestDrawRanges(IndexBuffer* index_buffer_info) {
+  Shader* vertex_shader = GetActiveVertexShader();
+  if (!vertex_shader) {
+    return true;
+  }
+  if (!vertex_shader->IsUcodeAnalyzed()) {
+    vertex_shader->AnalyzeUcode(ucode_disasm_buffer_, GetXenosSettings().dump_shaders.Get());
+  }
+  // Every draw re-checks its ranges; the check is a bitmap lookup when nothing changed. The
+  // Vulkan and D3D12 backends skip it while a fetch constant stays the same within a frame.
+  std::pair<u32, u32> ranges[96 + 1];
+  size_t range_count = 0;
+  const Shader::ConstantRegisterMap& constant_map = vertex_shader->GetConstantRegisterMap();
+  for (u32 i = 0; i < rex::CountOf(constant_map.vertex_fetch_bitmap); ++i) {
+    u32 bits = constant_map.vertex_fetch_bitmap[i];
+    u32 j;
+    while (rex::bit_scan_forward(bits, &j)) {
+      bits &= ~(u32(1) << j);
+      const u32 vfetch_index = i * 32 + j;
+      const xenos::VertexFetch vfetch = register_file_->GetVertexFetch(vfetch_index);
+      if (vfetch.type != xenos::FetchConstantType::kVertex &&
+          !(vfetch.type == xenos::FetchConstantType::kInvalidVertex &&
+            GetXenosSettings().allow_invalid_fetch_constants.Get())) {
+        // Vulkan drops such draws; there is nothing to upload for them either.
+        return true;
+      }
+      ranges[range_count++] = {vfetch.address << 2, vfetch.size << 2};
+    }
+  }
+  if (index_buffer_info && index_buffer_info->guest_base && index_buffer_info->length) {
+    ranges[range_count++] = {index_buffer_info->guest_base,
+                             static_cast<u32>(index_buffer_info->length)};
+  }
+  if (!shared_memory_->RequestRanges(ranges, range_count)) {
+    REXGPU_WARN("WebGPU: failed to upload the vertex and index buffers of a draw");
+    return false;
+  }
   return true;
 }
 
@@ -165,6 +267,11 @@ bool WebGPUCommandProcessor::ReadFrontBuffer(u32& width_out, u32& height_out) {
 void WebGPUCommandProcessor::IssueSwap(u32, u32 frontbuffer_width, u32 frontbuffer_height) {
   if (!graphics_system_ || !provider_) {
     return;
+  }
+  Submit();
+  ++swap_count_;
+  if (verify_shared_memory_interval_ && swap_count_ % verify_shared_memory_interval_ == 0) {
+    shared_memory_->VerifyValidPages();
   }
   Presenter* presenter = graphics_system_->GetHostPresenter();
   if (!presenter) {
