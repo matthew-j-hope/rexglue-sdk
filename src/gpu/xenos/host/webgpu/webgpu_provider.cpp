@@ -11,6 +11,7 @@
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <string>
 #include <string_view>
@@ -251,6 +252,16 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
     return nullptr;
   }
   provider->device_ = device;
+  // Dawn reports details here, such as the spirv-val message behind a rejected shader.
+  device.SetLoggingCallback([](wgpu::LoggingType type, wgpu::StringView message) {
+    static std::atomic<u32> logged{0};
+    if (type == wgpu::LoggingType::Verbose || type == wgpu::LoggingType::Info ||
+        logged.fetch_add(1) >= 64) {
+      return;
+    }
+    REXGPU_WARN("WebGPU: Dawn {}: {}", type == wgpu::LoggingType::Error ? "error" : "warning",
+                std::string_view(message.data, message.length));
+  });
   provider->queue_ = device.GetQueue();
   device.GetLimits(&provider->limits_);
   REXGPU_INFO("WebGPU: device created, max buffer {} MB, max storage binding {} MB",

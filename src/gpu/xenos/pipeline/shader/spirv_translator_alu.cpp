@@ -904,8 +904,7 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
           type_float, ext_inst_glsl_std_450_, GLSLstd450Log2,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
       return builder_->createTriOp(spv::OpSelect, type_float,
-                                   builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                         builder_->makeFloatConstant(-INFINITY)),
+                                   IsFloatInfinity(result, true),
                                    builder_->makeFloatConstant(-FLT_MAX), result);
     }
     case xenos::ucode::AluScalarOpcode::kRcpc: {
@@ -913,12 +912,10 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
           spv::OpFDiv, type_float, const_float_1,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
       result = builder_->createTriOp(spv::OpSelect, type_float,
-                                     builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                           builder_->makeFloatConstant(-INFINITY)),
+                                     IsFloatInfinity(result, true),
                                      builder_->makeFloatConstant(-FLT_MAX), result);
       return builder_->createTriOp(spv::OpSelect, type_float,
-                                   builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                         builder_->makeFloatConstant(INFINITY)),
+                                   IsFloatInfinity(result, false),
                                    builder_->makeFloatConstant(FLT_MAX), result);
     }
     case xenos::ucode::AluScalarOpcode::kRcpf: {
@@ -926,13 +923,11 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
           spv::OpFDiv, type_float, const_float_1,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
       result = builder_->createTriOp(spv::OpSelect, type_float,
-                                     builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                           builder_->makeFloatConstant(INFINITY)),
+                                     IsFloatInfinity(result, false),
                                      const_float_0, result);
       // Cannot create -0.0f with makeFloatConstant (float comparison), use the bit pattern.
       result = builder_->createTriOp(spv::OpSelect, type_uint,
-                                     builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                           builder_->makeFloatConstant(-INFINITY)),
+                                     IsFloatInfinity(result, true),
                                      builder_->makeUintConstant(static_cast<u32>(INT32_MIN)),
                                      builder_->createUnaryOp(spv::OpBitcast, type_uint, result));
       return builder_->createUnaryOp(spv::OpBitcast, type_float, result);
@@ -947,12 +942,10 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
           type_float, ext_inst_glsl_std_450_, GLSLstd450InverseSqrt,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
       result = builder_->createTriOp(spv::OpSelect, type_float,
-                                     builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                           builder_->makeFloatConstant(-INFINITY)),
+                                     IsFloatInfinity(result, true),
                                      builder_->makeFloatConstant(-FLT_MAX), result);
       return builder_->createTriOp(spv::OpSelect, type_float,
-                                   builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                         builder_->makeFloatConstant(INFINITY)),
+                                   IsFloatInfinity(result, false),
                                    builder_->makeFloatConstant(FLT_MAX), result);
     }
     case xenos::ucode::AluScalarOpcode::kRsqf: {
@@ -960,13 +953,11 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
           type_float, ext_inst_glsl_std_450_, GLSLstd450InverseSqrt,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001));
       result = builder_->createTriOp(spv::OpSelect, type_float,
-                                     builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                           builder_->makeFloatConstant(INFINITY)),
+                                     IsFloatInfinity(result, false),
                                      const_float_0, result);
       // Cannot create -0.0f with makeFloatConstant (float comparison), use the bit pattern.
       result = builder_->createTriOp(spv::OpSelect, type_uint,
-                                     builder_->createBinOp(spv::OpFOrdEqual, type_bool, result,
-                                                           builder_->makeFloatConstant(-INFINITY)),
+                                     IsFloatInfinity(result, true),
                                      builder_->makeUintConstant(static_cast<u32>(INT32_MIN)),
                                      builder_->createUnaryOp(spv::OpBitcast, type_uint, result));
       return builder_->createUnaryOp(spv::OpBitcast, type_float, result);

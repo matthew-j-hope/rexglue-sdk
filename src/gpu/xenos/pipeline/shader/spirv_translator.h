@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,7 +25,10 @@
 #include <rex/xenos/format.h>
 #include <rex/xenos/state.h>
 #include <rex/bit.h>
-#include "gpu/xenos/host/vulkan/vulkan_device.h"
+
+namespace rex::gpu::vulkan {
+class VulkanDevice;
+}  // namespace rex::gpu::vulkan
 
 namespace rex::gpu {
 
@@ -199,8 +203,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     /** For non indexed line loop draws, the host vertex index that maps to guest vertex 0. */
     u32 line_loop_closing_index;
     i32 vertex_base_index;
+    u32 vertex_index_min;
+    u32 vertex_index_max;
     u32 vertex_index_reset;
-    u32 compute_memexport_vertex_count;
     f32 user_clip_planes[6][4];
 
     f32 ndc_scale[3];
@@ -212,9 +217,6 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     f32 point_constant_diameter[2];
     /** Diameter in guest screen coordinates to radius in NDC for the host viewport. */
     f32 point_screen_diameter_to_ndc_radius[2];
-    /** 1 bit per texture fetch constant that references a draw resolution scaled texture. */
-    u32 textures_resolution_scaled;
-
     /**
      * Post swizzle TextureSign per byte for each needed component of the 32 used texture
      * fetch constants.
@@ -228,6 +230,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
      */
     u32 texture_swizzles[16];
 
+    /** 1 bit per texture fetch constant that references a draw resolution scaled texture. */
+    u32 textures_resolution_scaled;
+
     f32 alpha_test_reference;
     /**
      * Bits 0:7 are the alpha to coverage dither offsets from RB_COLORCONTROL bits 24:31, bit 8
@@ -236,6 +241,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     u32 alpha_to_mask;
     u32 edram_32bpp_tile_pitch_dwords_scaled;
     u32 edram_depth_base_dwords_scaled;
+    u32 compute_memexport_vertex_count;
+    f32 tessellation_factor_range_min;
+    f32 tessellation_factor_range_max;
 
     f32 color_exp_bias[4];
 
@@ -282,12 +290,25 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     f32 edram_rt_clamp[4][4];
 
     f32 edram_blend_constant[4];
-
-    u32 vertex_index_min;
-    u32 vertex_index_max;
-    f32 tessellation_factor_range_min;
-    f32 tessellation_factor_range_max;
   };
+  // std140 (and WGSL uniform) alignment of the members declared as vectors and arrays; WebGPU
+  // rejects misaligned ones. Scalars only need 4.
+  static_assert(offsetof(SystemConstants, user_clip_planes) % 16 == 0);
+  static_assert(offsetof(SystemConstants, ndc_scale) % 16 == 0);
+  static_assert(offsetof(SystemConstants, ndc_offset) % 16 == 0);
+  static_assert(offsetof(SystemConstants, point_constant_diameter) % 8 == 0);
+  static_assert(offsetof(SystemConstants, point_screen_diameter_to_ndc_radius) % 8 == 0);
+  static_assert(offsetof(SystemConstants, texture_swizzled_signs) % 16 == 0);
+  static_assert(offsetof(SystemConstants, texture_swizzles) % 16 == 0);
+  static_assert(offsetof(SystemConstants, color_exp_bias) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_stencil_front) % 8 == 0);
+  static_assert(offsetof(SystemConstants, edram_stencil_back) % 8 == 0);
+  static_assert(offsetof(SystemConstants, edram_rt_base_dwords_scaled) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_rt_format_flags) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_rt_blend_factors_ops) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_rt_keep_mask) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_rt_clamp) % 16 == 0);
+  static_assert(offsetof(SystemConstants, edram_blend_constant) % 16 == 0);
 
   enum ConstantBuffer : u8 {
     kConstantBufferSystem,
@@ -328,6 +349,7 @@ class SPIRVShaderTranslator : public ShaderTranslator {
   static constexpr u32 kSPIRVMagicToolID = 26;
 
   struct Features {
+    /** Defined by the Vulkan backend. */
     explicit Features(const gpu::vulkan::VulkanDevice* vulkan_device);
     explicit Features(bool all = false);
 
@@ -353,6 +375,12 @@ class SPIRVShaderTranslator : public ShaderTranslator {
 
     bool demote_to_helper_invocation;
     bool sample_rate_shading;
+
+    /**
+     * Restrictions of Tint's SPIR-V reader (WebGPU), which converts to WGSL: Invariant only on
+     * the position output, and no switch case fallthrough in the main control flow loop.
+     */
+    bool tint_restrictions = false;
   };
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
@@ -395,6 +423,16 @@ class SPIRVShaderTranslator : public ShaderTranslator {
    * @param ext_inst_glsl_std_450 ID of the imported GLSL.std.450 instruction set.
    * @return ID of the 7e3 value as a uint.
    */
+  /**
+   * Returns whether a float scalar is +infinity or -infinity, comparing the bits: WGSL (Tint)
+   * rejects non-finite float constants.
+   */
+  spv::Id IsFloatInfinity(spv::Id value, bool negative) {
+    return builder_->createBinOp(spv::OpIEqual, type_bool,
+                                 builder_->createUnaryOp(spv::OpBitcast, type_uint, value),
+                                 builder_->makeUintConstant(negative ? 0xFF800000u : 0x7F800000u));
+  }
+
   static spv::Id PreClampedFloat32To7e3(SPIRVBuilder& builder, spv::Id f32_scalar,
                                         spv::Id ext_inst_glsl_std_450);
   /**
@@ -1049,24 +1087,24 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     kSystemConstantVertexIndexEndian,
     kSystemConstantLineLoopClosingIndex,
     kSystemConstantVertexBaseIndex,
-    kSystemConstantVertexIndexReset,
-    kSystemConstantComputeMemExportVertexCount,
-    kSystemConstantUserClipPlanes,
     kSystemConstantVertexIndexMin,
     kSystemConstantVertexIndexMax,
+    kSystemConstantVertexIndexReset,
+    kSystemConstantUserClipPlanes,
     kSystemConstantNDCScale,
     kSystemConstantPointVertexDiameterMin,
     kSystemConstantNDCOffset,
     kSystemConstantPointVertexDiameterMax,
     kSystemConstantPointConstantDiameter,
     kSystemConstantPointScreenDiameterToNDCRadius,
-    kSystemConstantTexturesResolutionScaled,
     kSystemConstantTextureSwizzledSigns,
     kSystemConstantTextureSwizzles,
+    kSystemConstantTexturesResolutionScaled,
     kSystemConstantAlphaTestReference,
     kSystemConstantAlphaToMask,
     kSystemConstantEDRAM32bppTilePitchDwordsScaled,
     kSystemConstantEDRAMDepthBaseDwordsScaled,
+    kSystemConstantComputeMemExportVertexCount,
     kSystemConstantColorExpBias,
     kSystemConstantEDRAMPolyOffsetFrontScale,
     kSystemConstantEDRAMPolyOffsetBackScale,

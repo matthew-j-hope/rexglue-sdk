@@ -30,6 +30,9 @@
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
 #include "gpu/xenos/host/webgpu/webgpu_settings.h"
 #include "gpu/xenos/host/webgpu/webgpu_upload_buffer_pool.h"
+#include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/webgpu/webgpu_pipeline_cache.h"
+#include "gpu/xenos/webgpu/webgpu_primitive_processor.h"
 #include "gpu/xenos/webgpu/webgpu_shared_memory.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 
@@ -72,6 +75,17 @@ bool WebGPUCommandProcessor::SetupContext() {
     REXGPU_ERROR("WebGPU: failed to initialize the shared memory");
     return false;
   }
+  primitive_processor_ = std::make_unique<WebGPUPrimitiveProcessor>(
+      *register_file_, GetXenosSettings(), physical_memory_, write_watch_, *shared_memory_, *this);
+  if (!primitive_processor_->Initialize()) {
+    REXGPU_ERROR("WebGPU: failed to initialize the primitive processor");
+    return false;
+  }
+  pipeline_cache_ = std::make_unique<WebGPUPipelineCache>(*this, *register_file_);
+  if (!pipeline_cache_->Initialize()) {
+    REXGPU_ERROR("WebGPU: failed to initialize the pipeline cache");
+    return false;
+  }
   verify_shared_memory_interval_ =
       static_cast<u32>(std::max(0, provider_->GetSettings().verify_shared_memory.Get()));
   shared_memory_->SetRecordUploads(verify_shared_memory_interval_ != 0);
@@ -84,10 +98,11 @@ void WebGPUCommandProcessor::ShutdownContext() {
     Submit();
     provider_->WaitForIdle();
   }
+  pipeline_cache_.reset();
+  primitive_processor_.reset();
   shared_memory_.reset();
   command_encoder_ = nullptr;
   upload_buffer_pool_.reset();
-  shaders_.clear();
   provider_ = nullptr;
 }
 
@@ -117,6 +132,9 @@ void WebGPUCommandProcessor::Submit() {
   }
   // The staging pages must be unmapped before the copies from them run.
   upload_buffer_pool_->FlushBeforeSubmit();
+  if (primitive_processor_) {
+    primitive_processor_->FlushBeforeSubmit();
+  }
   wgpu::CommandBuffer commands = command_encoder_.Finish();
   command_encoder_ = nullptr;
   provider_->GetQueue().Submit(1, &commands);
@@ -133,34 +151,118 @@ void WebGPUCommandProcessor::PrepareForWait() {
 Shader* WebGPUCommandProcessor::LoadShader(xenos::ShaderType shader_type, u32,
                                            const u32* host_address, u32 dword_count) {
   const u64 hash = XXH3_64bits(host_address, dword_count * sizeof(u32));
-  auto [it, inserted] = shaders_.try_emplace(hash);
-  if (inserted) {
-    it->second = std::make_unique<Shader>(shader_type, hash, host_address, dword_count);
-  }
-  return it->second.get();
+  return pipeline_cache_->LoadShader(shader_type, host_address, dword_count, hash);
 }
 
-bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer* index_buffer_info,
-                                       bool) {
+bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, bool) {
   if (!shared_memory_) {
     return true;
   }
-  return RequestDrawRanges(index_buffer_info);
-}
-
-bool WebGPUCommandProcessor::RequestDrawRanges(IndexBuffer* index_buffer_info) {
-  Shader* vertex_shader = GetActiveVertexShader();
-  if (!vertex_shader) {
+  const xenos::RegisterFile& regs = *register_file_;
+  if (regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode == xenos::EDRAMMode::kCopy) {
+    // Resolves arrive through IssueCopy.
     return true;
   }
-  if (!vertex_shader->IsUcodeAnalyzed()) {
-    vertex_shader->AnalyzeUcode(ucode_disasm_buffer_, GetXenosSettings().dump_shaders.Get());
+
+  auto* vertex_shader = static_cast<WebGPUShader*>(GetActiveVertexShader());
+  if (!vertex_shader) {
+    return false;
   }
+  pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
+  const bool memexport_used_vertex = vertex_shader->GetMemExportEMWritten() != 0;
+  const xenos::EDRAMMode edram_mode = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
+  const bool primitive_polygonal = draw_state::IsPrimitivePolygonal(regs);
+  auto* bound_pixel_shader = static_cast<WebGPUShader*>(GetActivePixelShader());
+  if (bound_pixel_shader) {
+    pipeline_cache_->AnalyzeShaderUcode(*bound_pixel_shader);
+  }
+  // Memexport is not emulated yet (fragment stores are possible in WebGPU, vertex ones are not).
+  bool is_rasterization_done =
+      draw_state::IsRasterizationPotentiallyDone(regs, primitive_polygonal, false);
+  if (regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0 && is_rasterization_done) {
+    return true;
+  }
+  WebGPUShader* pixel_shader = nullptr;
+  if (is_rasterization_done) {
+    if (edram_mode == xenos::EDRAMMode::kColorDepth && bound_pixel_shader &&
+        draw_state::IsPixelShaderNeededWithRasterization(*bound_pixel_shader, regs)) {
+      pixel_shader = bound_pixel_shader;
+    }
+  } else {
+    if (memexport_used_vertex) {
+      ++draws_memexport_skipped_;
+    }
+    return true;
+  }
+  if (memexport_used_vertex || (pixel_shader && pixel_shader->GetMemExportEMWritten())) {
+    // The translator needs memory stores to translate memexport; not emulated yet.
+    ++draws_memexport_skipped_;
+    return true;
+  }
+  if (!draw_state::IsRasterizationDone(regs, primitive_polygonal, false)) {
+    return true;
+  }
+
+  const xenos::reg::RB_DEPTHCONTROL normalized_depth_control =
+      draw_state::GetNormalizedDepthControl(regs);
+  u32 ps_param_gen_pos = UINT32_MAX;
+  const u32 interpolator_mask =
+      pixel_shader ? (vertex_shader->GetWritesInterpolators() &
+                      pixel_shader->GetInterpolatorInputMask(
+                          regs.Get<xenos::reg::SQ_PROGRAM_CNTL>(),
+                          regs.Get<xenos::reg::SQ_CONTEXT_MISC>(), ps_param_gen_pos))
+                   : 0;
+
+  PrimitiveProcessor::ProcessingResult primitive_processing_result;
+  if (!primitive_processor_->Process(primitive_processing_result)) {
+    REXGPU_WARN("WebGPU: primitive processing failed");
+    return false;
+  }
+  if (!primitive_processing_result.host_draw_vertex_count) {
+    return true;
+  }
+  const Shader::HostVertexShaderType host_vertex_shader_type =
+      primitive_processing_result.host_vertex_shader_type;
+  if (host_vertex_shader_type != Shader::HostVertexShaderType::kVertex &&
+      host_vertex_shader_type != Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
+      host_vertex_shader_type != Shader::HostVertexShaderType::kRectangleListAsTriangleStrip) {
+    // Tessellation needs tessellation shaders, which WebGPU lacks.
+    ++draws_unsupported_;
+    return true;
+  }
+  const SPIRVShaderTranslator::Modification vertex_shader_modification =
+      pipeline_cache_->GetCurrentVertexShaderModification(
+          *vertex_shader, host_vertex_shader_type, interpolator_mask,
+          ps_param_gen_pos != UINT32_MAX);
+  const SPIRVShaderTranslator::Modification pixel_shader_modification =
+      pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
+                         *pixel_shader, interpolator_mask, ps_param_gen_pos,
+                         normalized_depth_control, false, false)
+                   : SPIRVShaderTranslator::Modification(0);
+  auto* vertex_shader_translation = static_cast<WebGPUShader::WebGPUTranslation*>(
+      vertex_shader->GetOrCreateTranslation(vertex_shader_modification.value));
+  auto* pixel_shader_translation =
+      pixel_shader ? static_cast<WebGPUShader::WebGPUTranslation*>(
+                         pixel_shader->GetOrCreateTranslation(pixel_shader_modification.value))
+                   : nullptr;
+  if (!pipeline_cache_->TranslateShaders(vertex_shader_translation, pixel_shader_translation)) {
+    ++draws_shader_failed_;
+    return true;
+  }
+
+  if (!RequestVertexBuffers(*vertex_shader)) {
+    return false;
+  }
+  ++draws_ready_;
+  return true;
+}
+
+bool WebGPUCommandProcessor::RequestVertexBuffers(const Shader& vertex_shader) {
   // Every draw re-checks its ranges; the check is a bitmap lookup when nothing changed. The
   // Vulkan and D3D12 backends skip it while a fetch constant stays the same within a frame.
-  std::pair<u32, u32> ranges[96 + 1];
+  std::pair<u32, u32> ranges[96];
   size_t range_count = 0;
-  const Shader::ConstantRegisterMap& constant_map = vertex_shader->GetConstantRegisterMap();
+  const Shader::ConstantRegisterMap& constant_map = vertex_shader.GetConstantRegisterMap();
   for (u32 i = 0; i < rex::CountOf(constant_map.vertex_fetch_bitmap); ++i) {
     u32 bits = constant_map.vertex_fetch_bitmap[i];
     u32 j;
@@ -171,18 +273,15 @@ bool WebGPUCommandProcessor::RequestDrawRanges(IndexBuffer* index_buffer_info) {
       if (vfetch.type != xenos::FetchConstantType::kVertex &&
           !(vfetch.type == xenos::FetchConstantType::kInvalidVertex &&
             GetXenosSettings().allow_invalid_fetch_constants.Get())) {
-        // Vulkan drops such draws; there is nothing to upload for them either.
-        return true;
+        REXGPU_WARN("WebGPU: vertex fetch constant {} ({:08X} {:08X}) is invalid", vfetch_index,
+                    vfetch.dword_0, vfetch.dword_1);
+        return false;
       }
       ranges[range_count++] = {vfetch.address << 2, vfetch.size << 2};
     }
   }
-  if (index_buffer_info && index_buffer_info->guest_base && index_buffer_info->length) {
-    ranges[range_count++] = {index_buffer_info->guest_base,
-                             static_cast<u32>(index_buffer_info->length)};
-  }
   if (!shared_memory_->RequestRanges(ranges, range_count)) {
-    REXGPU_WARN("WebGPU: failed to upload the vertex and index buffers of a draw");
+    REXGPU_WARN("WebGPU: failed to upload the vertex buffers of a draw");
     return false;
   }
   return true;
@@ -269,7 +368,14 @@ void WebGPUCommandProcessor::IssueSwap(u32, u32 frontbuffer_width, u32 frontbuff
     return;
   }
   Submit();
+  primitive_processor_->EndFrame();
   ++swap_count_;
+  if (swap_count_ % 600 == 0) {
+    REXGPU_INFO(
+        "WebGPU: {} draws ready, {} with rejected shaders, {} unsupported, {} with memexport "
+        "skipped",
+        draws_ready_, draws_shader_failed_, draws_unsupported_, draws_memexport_skipped_);
+  }
   if (verify_shared_memory_interval_ && swap_count_ % verify_shared_memory_interval_ == 0) {
     shared_memory_->VerifyValidPages();
   }

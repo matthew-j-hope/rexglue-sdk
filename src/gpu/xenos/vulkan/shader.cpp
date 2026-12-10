@@ -15,6 +15,7 @@
 #include "gpu/xenos/vulkan/shader.h"
 #include <rex/logging/log_category.h>
 #include "gpu/xenos/host/vulkan/vulkan_provider.h"
+#include "gpu/xenos/pipeline/shader/spirv_translator.h"
 
 namespace rex::gpu::vulkan {
 
@@ -70,3 +71,36 @@ std::unique_ptr<Shader::Translation> VulkanShader::CreateTranslationInstance(u64
 }
 
 }  // namespace rex::gpu::vulkan
+
+namespace rex::gpu {
+
+SPIRVShaderTranslator::Features::Features(const gpu::vulkan::VulkanDevice* const vulkan_device)
+    : max_storage_buffer_range(vulkan_device->GetProperties().maxStorageBufferRange),
+      full_draw_index_uint32(vulkan_device->GetProperties().fullDrawIndexUint32),
+      vertex_pipeline_stores_and_atomics(
+          vulkan_device->GetProperties().vertexPipelineStoresAndAtomics),
+      fragment_stores_and_atomics(vulkan_device->GetProperties().fragmentStoresAndAtomics),
+      clip_distance(vulkan_device->GetProperties().shaderClipDistance),
+      cull_distance(vulkan_device->GetProperties().shaderCullDistance),
+      image_view_format_swizzle(vulkan_device->GetProperties().imageViewFormatSwizzle),
+      signed_zero_inf_nan_preserve_float32(
+          vulkan_device->GetProperties().shaderSignedZeroInfNanPreserveFloat32),
+      denorm_flush_to_zero_float32(vulkan_device->GetProperties().shaderDenormFlushToZeroFloat32),
+      rounding_mode_rte_float32(vulkan_device->GetProperties().shaderRoundingModeRTEFloat32),
+      fragment_shader_sample_interlock(
+          vulkan_device->GetProperties().fragmentShaderSampleInterlock),
+      demote_to_helper_invocation(vulkan_device->GetProperties().shaderDemoteToHelperInvocation),
+      sample_rate_shading(vulkan_device->GetProperties().sampleRateShading) {
+  const u32 vulkan_api_version = vulkan_device->GetProperties().apiVersion;
+  if (vulkan_api_version >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+    spirv_version = spv::Spv_1_5;
+  } else if (vulkan_device->GetExtensions().ext_1_2_KHR_spirv_1_4) {
+    spirv_version = spv::Spv_1_4;
+  } else if (vulkan_api_version >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+    spirv_version = spv::Spv_1_3;
+  } else {
+    spirv_version = spv::Spv_1_0;
+  }
+}
+
+}  // namespace rex::gpu

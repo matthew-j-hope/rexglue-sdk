@@ -24,6 +24,8 @@
 
 namespace rex::gpu::webgpu {
 
+class WebGPUPipelineCache;
+class WebGPUPrimitiveProcessor;
 class WebGPUProvider;
 class WebGPUSharedMemory;
 class WebGPUUploadBufferPool;
@@ -31,8 +33,8 @@ class WebGPUUploadBufferPool;
 /**
  * Runs PM4, fences, memory and register writes and interrupts like the null command processor.
  *
- * Draws so far only make the shared memory upload what they read (index and vertex buffers);
- * nothing is rasterized. Copies are skipped, and a swap presents the front buffer texture read
+ * Draws are processed up to shader translation (primitive processing, index and vertex buffer
+ * uploads, translated shader modules); nothing is rasterized yet. Copies are skipped, and a swap presents the front buffer texture read
  * from guest memory and untiled on the CPU. Pipelines, render targets, resolves and textures
  * replace this step by step.
  *
@@ -67,8 +69,8 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   void PrepareForWait() override;
 
  private:
-  /** Makes the shared memory hold what the draw reads. */
-  bool RequestDrawRanges(IndexBuffer* index_buffer_info);
+  /** Makes the shared memory hold the vertex buffers the draw reads. */
+  bool RequestVertexBuffers(const Shader& vertex_shader);
 
   /**
    * Reads the 2D texture of fetch constant 0, the front buffer of a swap, as RGBA8.
@@ -80,11 +82,15 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   const WebGPUProvider* provider_ = nullptr;
   std::unique_ptr<WebGPUUploadBufferPool> upload_buffer_pool_;
   std::unique_ptr<WebGPUSharedMemory> shared_memory_;
+  std::unique_ptr<WebGPUPrimitiveProcessor> primitive_processor_;
+  std::unique_ptr<WebGPUPipelineCache> pipeline_cache_;
   wgpu::CommandEncoder command_encoder_;
-  string::StringBuffer ucode_disasm_buffer_;
   u32 verify_shared_memory_interval_ = 0;
   u64 swap_count_ = 0;
-  std::unordered_map<u64, std::unique_ptr<Shader>> shaders_;
+  u64 draws_ready_ = 0;
+  u64 draws_shader_failed_ = 0;
+  u64 draws_unsupported_ = 0;
+  u64 draws_memexport_skipped_ = 0;
   std::vector<u32> front_buffer_rgba8_;
 };
 

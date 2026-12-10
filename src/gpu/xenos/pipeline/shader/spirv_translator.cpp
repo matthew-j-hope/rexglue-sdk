@@ -45,35 +45,6 @@ SPIRVShaderTranslator::Features::Features(bool all)
       demote_to_helper_invocation(all),
       sample_rate_shading(all) {}
 
-SPIRVShaderTranslator::Features::Features(const gpu::vulkan::VulkanDevice* const vulkan_device)
-    : max_storage_buffer_range(vulkan_device->GetProperties().maxStorageBufferRange),
-      full_draw_index_uint32(vulkan_device->GetProperties().fullDrawIndexUint32),
-      vertex_pipeline_stores_and_atomics(
-          vulkan_device->GetProperties().vertexPipelineStoresAndAtomics),
-      fragment_stores_and_atomics(vulkan_device->GetProperties().fragmentStoresAndAtomics),
-      clip_distance(vulkan_device->GetProperties().shaderClipDistance),
-      cull_distance(vulkan_device->GetProperties().shaderCullDistance),
-      image_view_format_swizzle(vulkan_device->GetProperties().imageViewFormatSwizzle),
-      signed_zero_inf_nan_preserve_float32(
-          vulkan_device->GetProperties().shaderSignedZeroInfNanPreserveFloat32),
-      denorm_flush_to_zero_float32(vulkan_device->GetProperties().shaderDenormFlushToZeroFloat32),
-      rounding_mode_rte_float32(vulkan_device->GetProperties().shaderRoundingModeRTEFloat32),
-      fragment_shader_sample_interlock(
-          vulkan_device->GetProperties().fragmentShaderSampleInterlock),
-      demote_to_helper_invocation(vulkan_device->GetProperties().shaderDemoteToHelperInvocation),
-      sample_rate_shading(vulkan_device->GetProperties().sampleRateShading) {
-  const u32 vulkan_api_version = vulkan_device->GetProperties().apiVersion;
-  if (vulkan_api_version >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
-    spirv_version = spv::Spv_1_5;
-  } else if (vulkan_device->GetExtensions().ext_1_2_KHR_spirv_1_4) {
-    spirv_version = spv::Spv_1_4;
-  } else if (vulkan_api_version >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
-    spirv_version = spv::Spv_1_3;
-  } else {
-    spirv_version = spv::Spv_1_0;
-  }
-}
-
 u64 SPIRVShaderTranslator::GetDefaultVertexShaderModification(
     u32 dynamic_addressable_register_count,
     Shader::HostVertexShaderType host_vertex_shader_type) const {
@@ -259,12 +230,10 @@ void SPIRVShaderTranslator::StartTranslation() {
       {"vertex_index_endian", offsetof(SystemConstants, vertex_index_endian), type_uint},
       {"line_loop_closing_index", offsetof(SystemConstants, line_loop_closing_index), type_uint},
       {"vertex_base_index", offsetof(SystemConstants, vertex_base_index), type_int},
-      {"vertex_index_reset", offsetof(SystemConstants, vertex_index_reset), type_uint},
-      {"compute_memexport_vertex_count", offsetof(SystemConstants, compute_memexport_vertex_count),
-       type_uint},
-      {"user_clip_planes", offsetof(SystemConstants, user_clip_planes), type_float4_array_6},
       {"vertex_index_min", offsetof(SystemConstants, vertex_index_min), type_uint},
       {"vertex_index_max", offsetof(SystemConstants, vertex_index_max), type_uint},
+      {"vertex_index_reset", offsetof(SystemConstants, vertex_index_reset), type_uint},
+      {"user_clip_planes", offsetof(SystemConstants, user_clip_planes), type_float4_array_6},
       {"ndc_scale", offsetof(SystemConstants, ndc_scale), type_float3},
       {"point_vertex_diameter_min", offsetof(SystemConstants, point_vertex_diameter_min),
        type_float},
@@ -274,16 +243,18 @@ void SPIRVShaderTranslator::StartTranslation() {
       {"point_constant_diameter", offsetof(SystemConstants, point_constant_diameter), type_float2},
       {"point_screen_diameter_to_ndc_radius",
        offsetof(SystemConstants, point_screen_diameter_to_ndc_radius), type_float2},
-      {"textures_resolution_scaled", offsetof(SystemConstants, textures_resolution_scaled),
-       type_uint},
       {"texture_swizzled_signs", offsetof(SystemConstants, texture_swizzled_signs),
        type_uint4_array_2},
       {"texture_swizzles", offsetof(SystemConstants, texture_swizzles), type_uint4_array_4},
+      {"textures_resolution_scaled", offsetof(SystemConstants, textures_resolution_scaled),
+       type_uint},
       {"alpha_test_reference", offsetof(SystemConstants, alpha_test_reference), type_float},
       {"alpha_to_mask", offsetof(SystemConstants, alpha_to_mask), type_uint},
       {"edram_32bpp_tile_pitch_dwords_scaled",
        offsetof(SystemConstants, edram_32bpp_tile_pitch_dwords_scaled), type_uint},
       {"edram_depth_base_dwords_scaled", offsetof(SystemConstants, edram_depth_base_dwords_scaled),
+       type_uint},
+      {"compute_memexport_vertex_count", offsetof(SystemConstants, compute_memexport_vertex_count),
        type_uint},
       {"color_exp_bias", offsetof(SystemConstants, color_exp_bias), type_float4},
       {"edram_poly_offset_front_scale", offsetof(SystemConstants, edram_poly_offset_front_scale),
@@ -1221,7 +1192,16 @@ void SPIRVShaderTranslator::ProcessLabel(u32 cf_index) {
   // Every switch case must have the OpSelectionMerge and OpSwitch block as a predecessor.
   new_case->addPredecessor(main_switch_header_);
   if (!builder_->getBuildPoint()->isTerminated()) {
-    builder_->createBranch(new_case);
+    if (features_.tint_restrictions) {
+      // No fallthrough into the next case: go around the loop with the label as the next
+      // program counter, like a jump.
+      main_switch_next_pc_phi_operands_.push_back(
+          builder_->makeIntConstant(static_cast<int>(cf_index)));
+      main_switch_next_pc_phi_operands_.push_back(builder_->getBuildPoint()->getId());
+      builder_->createBranch(main_loop_continue_);
+    } else {
+      builder_->createBranch(new_case);
+    }
   }
   function.addBlock(new_case);
   builder_->setBuildPoint(new_case);
@@ -1541,7 +1521,9 @@ void SPIRVShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
       input_output_interpolators_[interpolator_index] = interpolator;
       builder_->addDecoration(interpolator, spv::DecorationLocation,
                               static_cast<int>(output_location));
-      builder_->addDecoration(interpolator, spv::DecorationInvariant);
+      if (!features_.tint_restrictions) {
+        builder_->addDecoration(interpolator, spv::DecorationInvariant);
+      }
       main_interface_.push_back(interpolator);
       ++output_location;
     }
@@ -1556,7 +1538,9 @@ void SPIRVShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
           spv::NoPrecision, spv::StorageClassOutput, type_float2, "xe_out_point_coordinates");
       builder_->addDecoration(output_point_coordinates_, spv::DecorationLocation,
                               static_cast<int>(output_location));
-      builder_->addDecoration(output_point_coordinates_, spv::DecorationInvariant);
+      if (!features_.tint_restrictions) {
+        builder_->addDecoration(output_point_coordinates_, spv::DecorationInvariant);
+      }
       main_interface_.push_back(output_point_coordinates_);
       ++output_location;
     } else {
@@ -1564,7 +1548,9 @@ void SPIRVShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
                                                     type_float, "xe_out_point_size");
       builder_->addDecoration(output_point_size_, spv::DecorationLocation,
                               static_cast<int>(output_location));
-      builder_->addDecoration(output_point_size_, spv::DecorationInvariant);
+      if (!features_.tint_restrictions) {
+        builder_->addDecoration(output_point_size_, spv::DecorationInvariant);
+      }
       main_interface_.push_back(output_point_size_);
       ++output_location;
     }
@@ -1621,7 +1607,13 @@ void SPIRVShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   type_output_per_vertex_ = type_struct_per_vertex;
   output_per_vertex_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassOutput,
                                                 type_struct_per_vertex, "");
-  builder_->addDecoration(output_per_vertex_, spv::DecorationInvariant);
+  if (features_.tint_restrictions) {
+    // WGSL allows @invariant only on the position, as glslang emits `invariant gl_Position`.
+    builder_->addMemberDecoration(type_struct_per_vertex, kOutputPerVertexMemberPosition,
+                                  spv::DecorationInvariant);
+  } else {
+    builder_->addDecoration(output_per_vertex_, spv::DecorationInvariant);
+  }
   main_interface_.push_back(output_per_vertex_);
 }
 
@@ -2698,7 +2690,9 @@ void SPIRVShaderTranslator::StartFragmentShaderBeforeMain() {
         output_or_var_fragment_data_[color_target_index] = output_fragment_data_rt;
         builder_->addDecoration(output_fragment_data_rt, spv::DecorationLocation,
                                 static_cast<int>(color_target_index));
-        builder_->addDecoration(output_fragment_data_rt, spv::DecorationInvariant);
+        if (!features_.tint_restrictions) {
+          builder_->addDecoration(output_fragment_data_rt, spv::DecorationInvariant);
+        }
         main_interface_.push_back(output_fragment_data_rt);
       }
     }

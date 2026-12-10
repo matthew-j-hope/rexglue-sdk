@@ -32,6 +32,21 @@ class SPIRVBuilder : public spv::Builder {
 
   using spv::Builder::createSelectionMerge;
 
+  /**
+   * spv::Builder::createTriOp, except that before SPIR-V 1.4 a scalar OpSelect condition with
+   * vector operands is splatted to a vector, which earlier versions require (Tint and spirv-val
+   * reject the scalar form).
+   */
+  spv::Id createTriOp(spv::Op op_code, spv::Id type_id, spv::Id operand1, spv::Id operand2,
+                      spv::Id operand3) {
+    if (op_code == spv::OpSelect && getSpvVersion() < spv::Spv_1_4 && isVectorType(type_id) &&
+        !isVector(operand1)) {
+      operand1 = smearScalar(spv::NoPrecision, operand1,
+                             makeVectorType(makeBoolType(), getNumTypeComponents(type_id)));
+    }
+    return spv::Builder::createTriOp(op_code, type_id, operand1, operand2, operand3);
+  }
+
   spv::Id CreateQuadOp(spv::Op op_code, spv::Id type_id, spv::Id operand1, spv::Id operand2,
                        spv::Id operand3, spv::Id operand4);
 

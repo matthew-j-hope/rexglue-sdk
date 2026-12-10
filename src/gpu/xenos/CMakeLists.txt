@@ -81,6 +81,9 @@ set(REXGPU_XENOS_WEBGPU_ALL
     webgpu/webgpu_xenos_provider.cpp
     webgpu/webgpu_command_processor.cpp
     webgpu/webgpu_shared_memory.cpp
+    webgpu/webgpu_pipeline_cache.cpp
+    webgpu/webgpu_primitive_processor.cpp
+    webgpu/webgpu_shader.cpp
     host/webgpu/webgpu_immediate_drawer.cpp
     host/webgpu/webgpu_presenter.cpp
     host/webgpu/webgpu_provider.cpp
@@ -215,11 +218,22 @@ endif ()
 if (REXGLUE_GPU_WEBGPU)
   rexgpu_xenos_library(
     rexgpu-xenos-webgpu gpu-xenos-webgpu "ReXGlue Xenos GPU emulation on WebGPU"
-    ${REXGPU_XENOS_WEBGPU_ALL}
+    ${REXGPU_XENOS_WEBGPU_ALL} ${REXGPU_XENOS_SPIRV_SOURCES}
   )
   target_compile_definitions(rexgpu-xenos-webgpu PRIVATE REX_GPU_XENOS_STATIC)
   target_link_libraries(
-    rexgpu-xenos-webgpu PRIVATE rexgpu-xenos-base rexgpu renderdoc xxHash::xxhash rex-dawn
+    rexgpu-xenos-webgpu
+    PRIVATE rexgpu-xenos-base
+            rexgpu
+            renderdoc
+            xxHash::xxhash
+            rex-dawn
+            glslang::SPIRV
+            glslang
+            MachineIndependent
+            GenericCodeGen
+            OSDependent
+            OGLCompiler
   )
 endif ()
 
