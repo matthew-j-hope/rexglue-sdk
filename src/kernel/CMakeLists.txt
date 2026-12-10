@@ -1,5 +1,5 @@
 add_library(rexkernel-objects OBJECT)
-add_library(rexkernel SHARED module_entry.cpp $<TARGET_OBJECTS:rexkernel-objects>)
+add_library(rexkernel ${REXGLUE_LIBRARY_TYPE} module_entry.cpp $<TARGET_OBJECTS:rexkernel-objects>)
 add_library(rex::kernel ALIAS rexkernel)
 rex_target_headers(rexkernel DIRS kernel)
 rexglue_link_host_allocator(rexkernel)

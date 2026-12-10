@@ -3,7 +3,7 @@ set(REXXBDM_SOURCES xbdm_bodies.cpp xbdm_module.cpp xbdm_stub.cpp)
 list(TRANSFORM REXXBDM_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 
 add_library(rexxbdm-objects OBJECT ${REXXBDM_SOURCES})
-add_library(rexxbdm SHARED module_entry.cpp $<TARGET_OBJECTS:rexxbdm-objects>)
+add_library(rexxbdm ${REXGLUE_LIBRARY_TYPE} module_entry.cpp $<TARGET_OBJECTS:rexxbdm-objects>)
 add_library(rex::xbdm ALIAS rexxbdm)
 rexglue_link_host_allocator(rexxbdm)
 set_target_properties(rexxbdm PROPERTIES EXPORT_NAME xbdm)

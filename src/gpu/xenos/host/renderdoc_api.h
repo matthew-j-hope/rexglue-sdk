@@ -17,7 +17,7 @@
 #include <rex/types.h>
 #include <rex/utility.h>
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_EMSCRIPTEN
 struct RENDERDOC_API_1_0_0;
 #else
 #include <renderdoc_app.h>

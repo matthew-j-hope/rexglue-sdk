@@ -7,7 +7,7 @@ else ()
   list(APPEND REX_UI_SDL3_SOURCES message_box_posix.cpp)
 endif ()
 
-add_library(rexui-sdl3 SHARED ${REX_UI_SDL3_SOURCES})
+add_library(rexui-sdl3 ${REXGLUE_LIBRARY_TYPE} ${REX_UI_SDL3_SOURCES})
 add_library(rex::ui-sdl3 ALIAS rexui-sdl3)
 rexglue_link_host_allocator(rexui-sdl3)
 set_target_properties(

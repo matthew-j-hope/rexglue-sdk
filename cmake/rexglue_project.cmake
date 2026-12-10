@@ -94,6 +94,11 @@ macro (rexglue_project name)
   if (REXGLUE_RECOMP_MAX_FILE_SIZE)
     set(_rexglue_codegen_max_file_size MAX_FILE_SIZE "${REXGLUE_RECOMP_MAX_FILE_SIZE}")
   endif ()
+  if (NOT TARGET rex::rexglue)
+    message(FATAL_ERROR "rexglue_project: no codegen tool. A web build of the SDK runs a native "
+                        "one: set REXGLUE_HOST_TOOL to the path of a native rexglue executable."
+    )
+  endif ()
   rexglue_add_codegen(
     ${name}_codegen
     MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/${name}_manifest.toml"

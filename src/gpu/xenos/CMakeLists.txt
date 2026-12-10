@@ -131,7 +131,7 @@ set(REXGPU_XENOS_PCH_HEADERS
 
 # Adds a Xenos driver library exported as rex::<export_name>.
 function (rexgpu_xenos_library target export_name description)
-  add_library(${target} SHARED ${ARGN})
+  add_library(${target} ${REXGLUE_LIBRARY_TYPE} ${ARGN})
   rexglue_link_host_allocator(${target})
   add_library(rex::${export_name} ALIAS ${target})
   set_target_properties(
@@ -176,6 +176,7 @@ rexgpu_xenos_library(
 target_compile_definitions(rexgpu-xenos-null PRIVATE REX_GPU_XENOS_STATIC)
 target_link_libraries(rexgpu-xenos-null PRIVATE rexgpu-xenos-base)
 
+if (NOT REXGLUE_WEB)
 rexgpu_xenos_library(
   rexgpu-xenos-vulkan gpu-xenos-vulkan "ReXGlue Xenos GPU emulation on Vulkan"
   ${REXGPU_XENOS_VULKAN_ALL}
@@ -196,6 +197,7 @@ target_link_libraries(
           rex-vma
           rex-vulkan-headers
 )
+endif ()
 
 if (REXGLUE_GPU_D3D12)
   rexgpu_xenos_library(

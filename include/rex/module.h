@@ -305,6 +305,25 @@ using EnumerateInterfacesFn = u32 (*)(InterfaceType* out, u32 capacity);
 namespace detail {
 
 /**
+ * A module library linked into the host binary instead of loaded as a DLL (REX_STATIC_MODULES,
+ * the WebAssembly build). REX_DECLARE_MODULE registers one per module; ModuleGroup::Load finds it
+ * by the library name the module would have as a DLL.
+ */
+struct StaticModule {
+  const char* name;
+  const char* (*build_identity)();
+  CreateInterfaceFn create;
+  EnumerateInterfacesFn enumerate;
+  StaticModule* next;
+};
+
+/** Adds a module linked into the host binary. Runs during static initialisation. */
+REX_API void RegisterStaticModule(StaticModule& module);
+
+/** Returns the linked module with the library name, or null. */
+REX_API const StaticModule* FindStaticModule(std::string_view name);
+
+/**
  * The descriptions of the interfaces a module serves.
  *
  * @tparam Interfaces The interfaces, each declared with REX_DECLARE_INTERFACE or
@@ -375,6 +394,36 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
  * @param ModuleClass A class deriving from IModule, with a default constructor. One instance exists
  * as long as the library.
  */
+#ifndef REX_STATIC_MODULES
+#define REX_STATIC_MODULES 0
+#endif
+
+#if REX_STATIC_MODULES
+// Linked into the host binary: the entry points stay local to the library, and a static
+// registration under REX_MODULE_NAME (the library name, set by the build) replaces the exports.
+#define REX_DECLARE_MODULE(ModuleClass)                                                           \
+  namespace {                                                                                     \
+  using ReXModuleType = ModuleClass;                                                              \
+  ReXModuleType& ReXModuleInstance() {                                                            \
+    static ModuleClass instance;                                                                  \
+    return instance;                                                                              \
+  }                                                                                               \
+  const char* ReXBuildIdentity() {                                                                \
+    return REXGLUE_BUILD_IDENTITY;                                                                \
+  }                                                                                               \
+  ::rex::IInterface* ReXCreateInterface(const char* name, ::rex::u32 version) {                   \
+    return ::rex::detail::CreateModuleInterface<ModuleClass>(ReXModuleInstance(), name, version); \
+  }                                                                                               \
+  ::rex::u32 ReXEnumerateInterfaces(::rex::InterfaceType* out, ::rex::u32 capacity) {             \
+    return ::rex::detail::EnumerateModuleInterfaces(ReXModuleInstance(), out, capacity);          \
+  }                                                                                               \
+  ::rex::detail::StaticModule g_rex_static_module{REX_MODULE_NAME, &ReXBuildIdentity,             \
+                                                  &ReXCreateInterface, &ReXEnumerateInterfaces,   \
+                                                  nullptr};                                       \
+  [[maybe_unused]] const bool g_rex_static_module_registered =                                    \
+      (::rex::detail::RegisterStaticModule(g_rex_static_module), true);                           \
+  }
+#else
 #define REX_DECLARE_MODULE(ModuleClass)                                                           \
   namespace {                                                                                     \
   using ReXModuleType = ModuleClass;                                                              \
@@ -394,3 +443,4 @@ inline u32 EnumerateModuleInterfaces(const IModule& module, InterfaceType* out, 
                                                                  ::rex::u32 capacity) {           \
     return ::rex::detail::EnumerateModuleInterfaces(ReXModuleInstance(), out, capacity);          \
   }
+#endif

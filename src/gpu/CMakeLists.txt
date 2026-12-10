@@ -1,4 +1,4 @@
-add_library(rexgpu SHARED graphics_module.cpp graphics_system.cpp present_thread.cpp)
+add_library(rexgpu ${REXGLUE_LIBRARY_TYPE} graphics_module.cpp graphics_system.cpp present_thread.cpp)
 set(REX_GPU_SCOPE PUBLIC)
 add_library(rex::gpu ALIAS rexgpu)
 rex_target_headers(rexgpu DIRS gpu)
@@ -16,7 +16,7 @@ target_include_directories(
 )
 rexglue_add_version_resource(rexgpu DESCRIPTION "ReXGlue graphics")
 
-if (NOT WIN32 AND NOT APPLE)
+if (NOT WIN32 AND NOT APPLE AND NOT REXGLUE_WEB)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(X11_XCB REQUIRED x11-xcb)
   pkg_check_modules(WAYLAND REQUIRED wayland-client)

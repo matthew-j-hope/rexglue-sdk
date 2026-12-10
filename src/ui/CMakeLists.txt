@@ -22,7 +22,7 @@ add_library(
   video_mode.cpp
   window_settings.cpp
 )
-add_library(rexui SHARED module_entry.cpp $<TARGET_OBJECTS:rexui-objects>)
+add_library(rexui ${REXGLUE_LIBRARY_TYPE} module_entry.cpp $<TARGET_OBJECTS:rexui-objects>)
 add_library(rex::ui ALIAS rexui)
 rex_target_headers(rexui DIRS ui)
 rexglue_link_host_allocator(rexui)
@@ -45,4 +45,6 @@ endforeach ()
 rex_target_pch(rexui-objects)
 rexglue_add_version_resource(rexui DESCRIPTION "ReXGlue UI")
 
-add_subdirectory(sdl3)
+if (NOT REXGLUE_WEB)
+  add_subdirectory(sdl3)
+endif ()

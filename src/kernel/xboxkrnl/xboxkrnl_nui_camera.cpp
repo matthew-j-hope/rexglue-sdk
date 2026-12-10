@@ -195,6 +195,7 @@ void StoreF64(u32 address, double value) {
 }
 
 bool EnvValue(const char* name, std::string& out) {
+#ifdef _WIN32
   char* value = nullptr;
   size_t size = 0;
   if (_dupenv_s(&value, &size, name) || !value) {
@@ -202,6 +203,13 @@ bool EnvValue(const char* name, std::string& out) {
   }
   out = value;
   std::free(value);
+#else
+  const char* value = std::getenv(name);
+  if (!value) {
+    return false;
+  }
+  out = value;
+#endif
   return true;
 }
 

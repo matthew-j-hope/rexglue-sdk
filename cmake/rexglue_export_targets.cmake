@@ -3,7 +3,9 @@ set_target_properties(rexppc PROPERTIES EXPORT_NAME ppc)
 set_target_properties(rexkernel PROPERTIES EXPORT_NAME kernel)
 set_target_properties(rexxam PROPERTIES EXPORT_NAME xam)
 set_target_properties(rexxbdm PROPERTIES EXPORT_NAME xbdm)
-set_target_properties(rexcodegen PROPERTIES EXPORT_NAME codegen)
+if (TARGET rexcodegen)
+  set_target_properties(rexcodegen PROPERTIES EXPORT_NAME codegen)
+endif ()
 set_target_properties(rexgpu PROPERTIES EXPORT_NAME gpu)
 
 set(REXGLUE_INSTALL_TARGETS
@@ -25,12 +27,11 @@ set(REXGLUE_MODULE_TARGETS
     rexhid
     rexui
     rexgpu
-    rexui-sdl3
-    rexapu-sdl3
-    rexhid-sdl3
     rexgpu-xenos-null
-    rexgpu-xenos-vulkan
 )
+if (NOT REXGLUE_WEB)
+  list(APPEND REXGLUE_MODULE_TARGETS rexui-sdl3 rexapu-sdl3 rexhid-sdl3 rexgpu-xenos-vulkan)
+endif ()
 if (WIN32)
   list(APPEND REXGLUE_MODULE_TARGETS rexhid-xinput)
 endif ()

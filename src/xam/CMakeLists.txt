@@ -42,7 +42,7 @@ set(REXXAM_SOURCES
 list(TRANSFORM REXXAM_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 
 add_library(rexxam-objects OBJECT ${REXXAM_SOURCES})
-add_library(rexxam SHARED module_entry.cpp $<TARGET_OBJECTS:rexxam-objects>)
+add_library(rexxam ${REXGLUE_LIBRARY_TYPE} module_entry.cpp $<TARGET_OBJECTS:rexxam-objects>)
 add_library(rex::xam ALIAS rexxam)
 rex_target_headers(rexxam DIRS xam)
 rexglue_link_host_allocator(rexxam)

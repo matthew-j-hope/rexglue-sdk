@@ -37,7 +37,7 @@ target_link_libraries(
   PRIVATE excrypt mspack
 )
 
-add_library(rexfilesystem SHARED module_entry.cpp $<TARGET_OBJECTS:rexfilesystem-objects>)
+add_library(rexfilesystem ${REXGLUE_LIBRARY_TYPE} module_entry.cpp $<TARGET_OBJECTS:rexfilesystem-objects>)
 add_library(rex::filesystem ALIAS rexfilesystem)
 rex_target_headers(rexfilesystem DIRS filesystem)
 rexglue_link_host_allocator(rexfilesystem)

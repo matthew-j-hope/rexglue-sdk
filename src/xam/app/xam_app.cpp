@@ -204,8 +204,15 @@ kernel::X_HRESULT XAMApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
               char path[96];
               std::snprintf(path, sizeof(path), "C:/dev/rdump/hud_%s_%ux%u_p%u.bin", plane.name,
                             plane.width, plane.height, plane.pitch);
+#ifdef _WIN32
               FILE* f = nullptr;
-              if (fopen_s(&f, path, "wb") == 0 && f) {
+              if (fopen_s(&f, path, "wb") != 0) {
+                f = nullptr;
+              }
+#else
+              FILE* f = std::fopen(path, "wb");
+#endif
+              if (f) {
                 std::fwrite(base, 1, plane.pitch * plane.height, f);
                 std::fclose(f);
               }

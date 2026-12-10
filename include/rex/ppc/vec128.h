@@ -444,10 +444,12 @@ f64 m128_f64(const simde__m128d& v) {
  * @tparam N Lane index, 0 or 1.
  * @param v The SSE register, read as two f64 lanes.
  */
+#if !defined(__wasm__)  // SIMDe makes __m128 and __m128d one type (v128_t) on WebAssembly
 template <int N>
 f64 m128_f64(const simde__m128& v) {
   return m128_f64<N>(simde_mm_castps_pd(v));
 }
+#endif
 
 /**
  * Returns the bits of a lane of an SSE register as i64.
@@ -467,9 +469,11 @@ i64 m128_i64(const simde__m128d& v) {
  * @tparam N Lane index, 0 or 1.
  * @param v The SSE register, read as two 64 bit lanes.
  */
+#if !defined(__wasm__)  // SIMDe makes __m128 and __m128d one type (v128_t) on WebAssembly
 template <int N>
 i64 m128_i64(const simde__m128& v) {
   return m128_i64<N>(simde_mm_castps_pd(v));
 }
+#endif
 
 }  // namespace rex::ppc

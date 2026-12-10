@@ -223,7 +223,9 @@ std::optional<u32> ThreadRegistry::AllocateTLS(PPCContext* context) {
   auto process_ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual<X_KPROCESS*>(
       static_cast<u32>(current_thread->GetGuestObject<X_KTHREAD>()->process));
   if (!process_ptr) {
-    REXSYS_ERROR("AllocateTLS: failed to resolve current process");
+    REXSYS_ERROR("AllocateTLS: failed to resolve current process (thread object {:08X}, process {:08X})",
+                 current_thread->GetGuestObject(),
+                 static_cast<u32>(current_thread->GetGuestObject<X_KTHREAD>()->process));
     kernel::xboxkrnl::KeKfReleaseSpinLock(*StateOf(runtime_).GetAddressSpace(), context, tls_lock,
                                           old_irql);
     return std::nullopt;

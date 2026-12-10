@@ -195,7 +195,13 @@ class REX_KERNEL_API BaseHeap {
   /** Translates an offset from the heap base to a host pointer. */
   template <typename T = u8*>
   T TranslateRelative(size_t relative_address) const {
+#if REX_PLATFORM_EMSCRIPTEN
+    // Folded web layout: the C0/E0 physical views share the A0 copy.
+    return reinterpret_cast<T>(
+        membase_ + rex::ppc::FoldGuestAddress(heap_base_ + static_cast<u32>(relative_address)));
+#else
     return reinterpret_cast<T>(membase_ + heap_base_ + host_address_offset_ + relative_address);
+#endif
   }
 
   /** Disposes and decommits all memory and clears the page table. */

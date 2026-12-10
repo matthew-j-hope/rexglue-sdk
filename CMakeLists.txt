@@ -48,11 +48,28 @@ option(REXGLUE_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(REXGLUE_BUILD_PPC_TESTS "Build PPC instruction tests" OFF)
 option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
 option(REXGLUE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
-option(REXGLUE_ENABLE_TRACY "Enable Tracy profiler integration" ON)
+if (EMSCRIPTEN)
+  set(_rexglue_tracy_default OFF)
+else ()
+  set(_rexglue_tracy_default ON)
+endif ()
+option(REXGLUE_ENABLE_TRACY "Enable Tracy profiler integration" ${_rexglue_tracy_default})
 option(REXGLUE_ENABLE_PERF_COUNTERS "Enable lightweight perf counter registry and overlay" ON)
 option(REXGLUE_VERIFY_HEADERS "Create the CMake targets that compile each public header alone" OFF)
 
 set(REXGLUE_GPU_D3D12 OFF)
+
+# WebAssembly (Emscripten). The SDK libraries are static there, and the module libraries register
+# themselves in the host binary instead of loading as DLLs (REX_STATIC_MODULES). The codegen tool
+# and the Vulkan backend are not built: a web build of a project takes the code the native tool
+# generated, and runs the null GPU until the WebGPU backend exists.
+if (EMSCRIPTEN)
+  set(REXGLUE_WEB ON)
+  set(REXGLUE_LIBRARY_TYPE STATIC)
+else ()
+  set(REXGLUE_WEB OFF)
+  set(REXGLUE_LIBRARY_TYPE SHARED)
+endif ()
 
 # Root of the SDK source tree
 set(REXGLUE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -119,8 +136,9 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
   endif ()
 endif ()
 
-# Require a 64 bit architecture
-if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+# Require a 64 bit architecture. WebAssembly is wasm32: guest memory is identity-mapped below
+# 0xC0000000 there (the folded layout), so host pointers need only 32 bits.
+if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT REXGLUE_WEB)
   message(FATAL_ERROR "ReXGlue only supports 64-bit architectures (x86_64 or ARM64)")
 endif ()
 
@@ -171,7 +189,9 @@ if (APPLE AND CMAKE_OSX_ARCHITECTURES)
   list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
 endif ()
 
-if (WIN32)
+if (REXGLUE_WEB)
+  set(REX_PLATFORM "web-wasm32")
+elseif (WIN32)
   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
     set(REX_PLATFORM "win-amd64")
   elseif (REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
@@ -294,7 +314,8 @@ endif ()
 
 # Enable warnings after thirdparty
 add_compile_options(
-  -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified -Werror
+  -Wall -Wextra -Wshadow -Wshadow-field -Wshadow-field-in-constructor-modified
+  $<$<NOT:$<BOOL:${REXGLUE_WEB}>>:-Werror>
 )
 
 add_subdirectory(src/base)
@@ -310,8 +331,25 @@ add_subdirectory(src/kernel)
 add_subdirectory(src/xam)
 add_subdirectory(src/xbdm)
 add_subdirectory(src/app)
-add_subdirectory(src/codegen)
-add_subdirectory(src/rexglue)
+if (NOT REXGLUE_WEB)
+  add_subdirectory(src/codegen)
+  add_subdirectory(src/rexglue)
+else ()
+  # The codegen tool runs on the build machine. A web build runs a native rexglue, normally the one
+  # of the SDK's native install; its output is the same for every target.
+  set(REXGLUE_HOST_TOOL
+      ""
+      CACHE FILEPATH "Native rexglue executable that a web build runs for codegen"
+  )
+  if (REXGLUE_HOST_TOOL)
+    if (NOT EXISTS "${REXGLUE_HOST_TOOL}")
+      message(FATAL_ERROR "REXGLUE_HOST_TOOL does not exist: ${REXGLUE_HOST_TOOL}")
+    endif ()
+    add_executable(rexglue IMPORTED GLOBAL)
+    set_target_properties(rexglue PROPERTIES IMPORTED_LOCATION "${REXGLUE_HOST_TOOL}")
+    add_executable(rex::rexglue ALIAS rexglue)
+  endif ()
+endif ()
 rexglue_group_object_libraries()
 include(cmake/rexglue_sdk.cmake)
 
@@ -342,9 +380,11 @@ message(STATUS "===========================================")
 include(cmake/rexglue_export_targets.cmake)
 
 # SDK install/export rules (skipped when consumed as a subdirectory)
-if (PROJECT_IS_TOP_LEVEL)
+if (PROJECT_IS_TOP_LEVEL AND NOT REXGLUE_WEB)
   include(cmake/rexglue_devenv.cmake)
   include(cmake/rexglue_install.cmake)
+elseif (PROJECT_IS_TOP_LEVEL)
+  # The web build is not installed: a project builds it as a subdirectory (REXSDK_DIR).
 else ()
   # When consumed via add_subdirectory(), provide the same interface as find_package().
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rexglue_target.cmake)

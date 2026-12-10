@@ -1,4 +1,4 @@
-add_library(rexapu-sdl3 SHARED sdl3_audio_driver.cpp)
+add_library(rexapu-sdl3 ${REXGLUE_LIBRARY_TYPE} sdl3_audio_driver.cpp)
 add_library(rex::apu-sdl3 ALIAS rexapu-sdl3)
 rexglue_link_host_allocator(rexapu-sdl3)
 set_target_properties(

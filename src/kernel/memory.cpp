@@ -132,7 +132,7 @@ u32 DescribeCrashAddress(u64 host_address, std::span<char> out) {
     const u64 base = reinterpret_cast<u64>(memory->GetVirtualMembase());
     if (host_address >= base && host_address - base < kGuestAddressSpace) {
       append("{}guest address 0x{:08X}", cursor == out.data() ? "" : ", ",
-             memory->HostToGuestVirtual(std::bit_cast<const void*>(host_address)));
+             memory->HostToGuestVirtual(reinterpret_cast<const void*>(static_cast<uintptr_t>(host_address))));
     }
   }
   if (const KernelThread* thread =
@@ -234,6 +234,14 @@ bool GuestAddressSpace::Initialize() {
         system_page_size_, system_page_size_ > 0x1000 ? "ON" : "OFF");
     return false;
   }
+#if REX_PLATFORM_EMSCRIPTEN
+  // The folded layout (rex/ppc/guest_memory.h): guest virtual addresses are linear memory
+  // addresses, and the one copy of physical memory is the 0xA0000000 range. Nothing is mapped.
+  mapping_base_ = nullptr;
+  virtual_membase_ = nullptr;
+  physical_membase_ = reinterpret_cast<u8*>(uintptr_t{0xA0000000u});
+  REXSYS_INFO("Guest memory in the folded layout: virtual base 0, physical base 0xA0000000");
+#else
   rex::memory::RemoveStaleFileMappings(kFileMappingPrefix);
   file_name_ = rex::memory::CreateFileMappingName(kFileMappingPrefix);
 
@@ -276,6 +284,7 @@ bool GuestAddressSpace::Initialize() {
   REXSYS_INFO("Guest memory mapped at virtual base 0x{:016X}, physical base 0x{:016X}",
               reinterpret_cast<uintptr_t>(virtual_membase_),
               reinterpret_cast<uintptr_t>(physical_membase_));
+#endif
 
   heaps_.v00000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestVirtual, 0x00000000,
                               0x40000000, kPageSize4KiB);

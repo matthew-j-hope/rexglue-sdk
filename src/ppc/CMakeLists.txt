@@ -1,5 +1,5 @@
 add_library(
-  rexppc SHARED
+  rexppc ${REXGLUE_LIBRARY_TYPE}
   detour_check.cpp
   dispatch.cpp
   embedded_metadata.cpp

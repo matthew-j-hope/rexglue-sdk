@@ -48,7 +48,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <cstdio>
 
 #include <mach/mach.h>
-#else
+#elif !defined(__EMSCRIPTEN__)
 #include <sys/eventfd.h>
 #endif
 #include <sys/socket.h>
@@ -227,6 +227,20 @@ std::array<std::atomic<bool>, static_cast<size_t>(SignalType::kCount)> g_signal_
 
 static void SignalHandler(int signal, siginfo_t* info, void* context);
 
+/**
+ * Sends a thread one of the runtime's signals. WebAssembly threads take no signal while they run,
+ * so there it fails, and suspending or redirecting another thread is unsupported.
+ */
+int SendThreadSignal(pthread_t thread, SignalType type) {
+#if defined(__EMSCRIPTEN__)
+  (void)thread;
+  (void)type;
+  return ENOTSUP;
+#else
+  return pthread_kill(thread, GetSystemSignal(type));
+#endif
+}
+
 void InstallSignalHandler(SignalType type) {
   bool expected = false;
   if (!g_signal_handler_installed[static_cast<size_t>(type)].compare_exchange_strong(expected,
@@ -247,6 +261,8 @@ void WidenProcessAffinity() {}
 u32 GetCallerSystemThreadID() {
 #if defined(__APPLE__)
   return static_cast<u32>(pthread_mach_thread_np(pthread_self()));
+#elif defined(__EMSCRIPTEN__)
+  return static_cast<u32>(gettid());
 #else
   return static_cast<u32>(syscall(SYS_gettid));
 #endif
@@ -718,7 +734,8 @@ class PosixCondition<Event> : public PosixConditionBase {
     if (poll_read_ != -1) {
       return poll_read_;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+    // No eventfd: a non-blocking pipe.
     int ends[2];
     if (pipe(ends) != 0) {
       return -1;
@@ -1146,6 +1163,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
       if (pthread_equal(thread_, pthread_self())) {
         pthread_setname_np(std::string(name).c_str());
       }
+#elif defined(__EMSCRIPTEN__)
+      // Emscripten has no pthread_setname_np; names show up only in our own logs.
 #else
       pthread_setname_np(thread_, std::string(name).c_str());
 #endif
@@ -1173,8 +1192,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   u64 GetAffinityMask() const {
     WaitStarted();
-#if defined(__APPLE__)
-    // macOS has no pthread affinity masks, so every logical processor is reported.
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+    // macOS and the web have no pthread affinity masks, so every logical processor is reported.
     auto cpu_count = std::min<u32>(GetLogicalProcessorCount(), 64);
     if (cpu_count == 64) {
       return std::numeric_limits<u64>::max();
@@ -1203,8 +1222,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
   void SetAffinityMask(u64 mask) const {
     WaitStarted();
-#if defined(__APPLE__)
-    // macOS has no pthread affinity masks, so this does nothing.
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+    // macOS and the web have no pthread affinity masks, so this does nothing.
     (void)mask;
 #else
     cpu_set_t cpu_set;
@@ -1271,6 +1290,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
 #if defined(__APPLE__)
     // macOS has no sigqueue, so pthread_kill delivers the signal without the sigval payload.
     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
+#elif defined(__EMSCRIPTEN__)
+    // WebAssembly has no signals that interrupt a running thread: the callback runs at the
+    // thread's next alertable wait, which the waiter wake above ends.
+    int result = 0;
 #else
     sigval value{};
     value.sival_ptr = this;
@@ -1398,7 +1421,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
       return true;
     }
     park_requests_.fetch_add(1, std::memory_order_acq_rel);
-    return pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend)) == 0;
+    if (SendThreadSignal(thread_, SignalType::kThreadSuspend) != 0) {
+      park_requests_.fetch_sub(1, std::memory_order_acq_rel);
+      suspend_count_ = 0;
+      state_ = State::kRunning;
+      return false;
+    }
+    return true;
   }
 
   bool SuspendIf(Thread::RedirectFilter filter, void* context) {
@@ -1422,7 +1451,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
       suspend_filter_context_ = context;
       suspend_result_.store(kRedirectWaiting, std::memory_order_relaxed);
       suspend_pending_.store(true, std::memory_order_release);
-      if (pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend)) != 0) {
+      if (SendThreadSignal(thread_, SignalType::kThreadSuspend) != 0) {
         suspend_pending_.store(false, std::memory_order_relaxed);
         suspend_count_ = 0;
         state_ = State::kRunning;
@@ -1477,7 +1506,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     {
       std::lock_guard state_lock(state_mutex_);
       if (state_ == State::kFinished ||
-          pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback)) != 0) {
+          SendThreadSignal(thread_, SignalType::kThreadUserCallback) != 0) {
         redirect_pending_.store(false, std::memory_order_relaxed);
         return false;
       }
@@ -2165,6 +2194,8 @@ void Thread::Exit(int exit_code) {
 void SetCurrentThreadName(const std::string_view name) {
 #if defined(__APPLE__)
   pthread_setname_np(std::string(name).c_str());
+#elif defined(__EMSCRIPTEN__)
+  // Emscripten has no pthread_setname_np.
 #else
   pthread_setname_np(pthread_self(), std::string(name).c_str());
 #endif

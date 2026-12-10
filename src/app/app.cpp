@@ -429,6 +429,16 @@ Result<void> App::Init(const CLIArgList& args) {
       }
     };
     state.DetectHeadless();
+    // A headless run (ui.driver none) opens no window and reads no pads, and apu.driver none
+    // mixes on a timer with no device: both drop the requirement, so the null drivers boot a
+    // title.
+    if (state.headless) {
+      state.needs.ui = false;
+      state.needs.input = false;
+    }
+    if (state.needs.audio && rex::string::Trim(std::string_view(state.audio->GetSettings().driver.Get())) == "none") {
+      state.needs.audio = false;
+    }
     if (state.needs.audio) {
       add_plugins(GetDriverModules(DriverType::kAudio, state.audio->GetSettings().driver.Get(), {},
                                    &factory));

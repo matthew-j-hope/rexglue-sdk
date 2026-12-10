@@ -156,6 +156,12 @@ set(XXHASH_BUILD_XXHSUM OFF)
 set(XXHASH_BUNDLED_MODE ON)
 add_subdirectory(xxHash/cmake_unofficial)
 target_compile_options(xxhash PRIVATE -w)
+if (REXGLUE_WEB)
+  # With wasm SIMD, xxhash.h includes <arm_neon.h> (SIMDe) inside its extern "C" block, and that
+  # pulls in emscripten.h, whose C++ templates fail there. Including emscripten.h first, outside the
+  # block, makes the later include a no-op.
+  target_compile_options(xxhash PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include emscripten.h>")
+endif ()
 
 # spdlog - logging engine behind the rex logger (git submodule, static, std::format)
 set(SPDLOG_BUILD_SHARED OFF)
@@ -208,6 +214,7 @@ endif ()
 #=============================================================================
 # SDL3 - Cross-platform media layer
 #=============================================================================
+if (NOT REXGLUE_WEB)  # no window, input or audio device in the headless web build yet
 set(SDL_INSTALL ON)
 set(SDL_SHARED ON)
 set(SDL_STATIC OFF)
@@ -272,6 +279,7 @@ foreach (sdl_target SDL3-static SDL3-shared SDL3_test SDL_uclibc)
     target_compile_options(${sdl_target} PRIVATE -w)
   endif ()
 endforeach ()
+endif ()
 
 #=============================================================================
 # DXC API headers (vendored from DirectXShaderCompiler, runtime-loaded)
@@ -287,6 +295,7 @@ endif ()
 # SPIR-V toolchain (only when Vulkan backend is enabled)
 #=============================================================================
 # glslang/SPIRV - SPIR-V code generation for shader translation
+if (NOT REXGLUE_WEB)  # the Vulkan backend is not built for the web
 set(ENABLE_GLSLANG_BINARIES OFF)
 set(ENABLE_SPVREMAPPER OFF)
 set(ENABLE_HLSL OFF)
@@ -316,6 +325,7 @@ rexglue_set_folder_recursive(${CMAKE_CURRENT_SOURCE_DIR}/glslang "thirdparty/gls
 # Create alias for older glslang versions that don't provide it
 if (NOT TARGET glslang::SPIRV)
   add_library(glslang::SPIRV ALIAS SPIRV)
+endif ()
 endif ()
 
 #=============================================================================
@@ -419,6 +429,22 @@ configure_file(
   "${FFMPEG_OVERLAY_SRC_DIR}/bsf_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec/bsf_list.c"
   COPYONLY
 )
+
+# WebAssembly: FFmpeg's config.h knows no such platform. Generate one from the Linux x86_64 config
+# with every x86 feature and assembly flag off, so only the portable C code builds.
+if (REXGLUE_WEB)
+  file(READ "${FFMPEG_DIR}/config_linux_x86_64.h" _ffmpeg_config)
+  string(REGEX REPLACE
+         "#define (ARCH_X86[A-Z0-9_]*|HAVE_(AESNI|AMD3DNOW|AMD3DNOWEXT|AVX|AVX2|AVX512|AVX512ICL|FMA3|FMA4|MMX|MMXEXT|SSE|SSE2|SSE3|SSE4|SSE42|SSSE3|XOP|CPUNOP|I686)(_EXTERNAL|_INLINE)?|HAVE_FAST_CMOV|HAVE_INLINE_ASM[A-Z_]*|HAVE_X86ASM|HAVE_SYMVER_[A-Z_]*|HAVE_ASM_TYPES_H|HAVE_FAST_64BIT|HAVE_SCHED_GETAFFINITY|HAVE_MMAP|HAVE_PTHREAD_CANCEL) 1"
+         "#define \\1 0" _ffmpeg_config "${_ffmpeg_config}"
+  )
+  string(REPLACE "#define ARCH_X86_64 1" "#define ARCH_X86_64 0" _ffmpeg_config "${_ffmpeg_config}")
+  file(WRITE "${FFMPEG_OVERLAY_BUILD_DIR}/config.h.new" "${_ffmpeg_config}")
+  file(COPY_FILE "${FFMPEG_OVERLAY_BUILD_DIR}/config.h.new" "${FFMPEG_OVERLAY_BUILD_DIR}/config.h"
+       ONLY_IF_DIFFERENT
+  )
+  unset(_ffmpeg_config)
+endif ()
 
 # Common defines for both libraries
 set(FFMPEG_COMMON_DEFINES HAVE_AV_CONFIG_H _USE_MATH_DEFINES # For M_PI/etc
@@ -546,6 +572,9 @@ target_include_directories(
   PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
 )
 target_compile_definitions(libavutil PRIVATE ${FFMPEG_COMMON_DEFINES})
+if (REXGLUE_WEB)
+  target_include_directories(libavutil BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
+endif ()
 target_compile_options(libavutil PRIVATE -w) # Suppress warnings in third-party code
 if (WIN32)
   target_link_libraries(libavutil PRIVATE bcrypt)

@@ -1,7 +1,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "hid/input_system.h"
 
 #include <algorithm>
@@ -395,10 +397,24 @@ void InputSystem::Stop() {
 
 namespace {
 
+/** Copies an environment variable into buffer. Returns its length, 0 when it is unset. */
+[[maybe_unused]] size_t CopyEnvironmentText(const char* name, char* buffer, size_t size) {
+#ifdef _WIN32
+  return GetEnvironmentVariableA(name, buffer, static_cast<DWORD>(size));
+#else
+  const char* value = std::getenv(name);
+  if (!value || !*value) {
+    return 0;
+  }
+  std::snprintf(buffer, size, "%s", value);
+  return std::strlen(value);
+#endif
+}
+
 // Injects a virtual pad button for menu testing.
 void ApplyForcedPadButton(u16& buttons) {
   char env[16] = {};
-  if (!GetEnvironmentVariableA("KP_PRESS_BUTTON", env, sizeof(env))) {
+  if (!CopyEnvironmentText("KP_PRESS_BUTTON", env, sizeof(env))) {
     return;
   }
   const u32 button = static_cast<u32>(std::strtoul(env, nullptr, 0));

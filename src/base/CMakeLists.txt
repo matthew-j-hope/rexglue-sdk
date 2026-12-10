@@ -1,4 +1,4 @@
-add_library(rexbase SHARED)
+add_library(rexbase ${REXGLUE_LIBRARY_TYPE})
 
 # Each group below names the target it moves to when the library splits.
 
@@ -65,6 +65,10 @@ rex_target_headers(
 rexglue_link_host_allocator(rexbase)
 set_target_properties(rexbase PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_compile_definitions(rexbase PRIVATE REX_BUILDING_BASE)
+if (REXGLUE_WEB)
+  # Module libraries are linked into the host and register themselves (rex/module.h).
+  target_compile_definitions(rexbase PUBLIC REX_STATIC_MODULES=1)
+endif ()
 target_compile_definitions(
   rexbase PUBLIC REX_PHYSICAL_OFFSET_IN_CODE=${REX_PHYSICAL_OFFSET_IN_CODE_VALUE}
 )
@@ -103,29 +107,36 @@ if (WIN32)
   )
   target_compile_definitions(rexbase PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 elseif (UNIX)
-  # Linux and macOS share the POSIX sources.
-  target_sources(
-    rexbase
-    PRIVATE clock_posix.cpp
-            dbg_posix.cpp
-            dynlib_posix.cpp
-            crash_posix.cpp
-            exception_handler_posix.cpp
-            fiber_posix.cpp
-            instance_lock_posix.cpp
-            log_sink_posix.cpp
-            mapped_memory_posix.cpp
-            memory_posix.cpp
-            platform/console_posix.cpp
-            platform/env_posix.cpp
-            platform/file_posix.cpp
-            process_resources_posix.cpp
-            relaunch_posix.cpp
-            socket_posix.cpp
-            system_posix.cpp
-            threading_posix.cpp
-            utf8_posix.cpp
+  # Linux, macOS and WebAssembly share the POSIX sources.
+  set(_rexbase_posix_sources
+      clock_posix.cpp
+      dbg_posix.cpp
+      dynlib_posix.cpp
+      crash_posix.cpp
+      exception_handler_posix.cpp
+      fiber_posix.cpp
+      instance_lock_posix.cpp
+      log_sink_posix.cpp
+      mapped_memory_posix.cpp
+      memory_posix.cpp
+      platform/console_posix.cpp
+      platform/env_posix.cpp
+      platform/file_posix.cpp
+      process_resources_posix.cpp
+      relaunch_posix.cpp
+      socket_posix.cpp
+      system_posix.cpp
+      threading_posix.cpp
+      utf8_posix.cpp
   )
+  if (REXGLUE_WEB)
+    # No signals on WebAssembly: a fault traps and ends the module. No mmap either: guest memory
+    # is the linear memory below 0xC0000000.
+    list(REMOVE_ITEM _rexbase_posix_sources crash_posix.cpp memory_posix.cpp)
+    list(APPEND _rexbase_posix_sources crash_web.cpp memory_web.cpp)
+  endif ()
+  target_sources(rexbase PRIVATE ${_rexbase_posix_sources})
+  unset(_rexbase_posix_sources)
   # These define _XOPEN_SOURCE before any system header, which a precompiled header would precede.
   set_source_files_properties(
     exception_handler_posix.cpp fiber_posix.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON

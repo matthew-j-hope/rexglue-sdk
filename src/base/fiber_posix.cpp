@@ -13,6 +13,8 @@
 #endif
 
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 namespace rex::platform {
@@ -27,15 +29,27 @@ Fiber* Fiber::GetCurrent() {
 
 Fiber* Fiber::ConvertCurrentThread() {
   auto f = std::make_unique<Fiber>();
+#if REX_PLATFORM_EMSCRIPTEN
+  // WebAssembly cannot switch stacks without Asyncify. A converted thread is a fiber that never
+  // switches, which is all a title without guest fibers needs.
+#else
   if (getcontext(&f->context_) == -1) {
     return nullptr;
   }
+#endif
   f->is_thread_fiber_ = true;
   g_current_fiber = f.get();
   return f.release();
 }
 
 Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
+#if REX_PLATFORM_EMSCRIPTEN
+  (void)stack_size;
+  (void)entry;
+  (void)arg;
+  std::fprintf(stderr, "Fiber::Create: guest fibers are not supported on WebAssembly\n");
+  return nullptr;
+#else
   auto f = std::make_unique<Fiber>();
   f->entry_ = entry;
   f->arg_ = arg;
@@ -49,6 +63,7 @@ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
   f->context_.uc_link = nullptr;
   makecontext(&f->context_, &Fiber::Trampoline, 0);
   return f.release();
+#endif
 }
 
 /*static*/ void Fiber::Trampoline() {
@@ -58,8 +73,15 @@ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
 
 void Fiber::SwitchTo(Fiber* target) {
   Fiber* from = g_current_fiber;
+#if REX_PLATFORM_EMSCRIPTEN
+  if (target != from) {
+    std::fprintf(stderr, "Fiber::SwitchTo: guest fibers are not supported on WebAssembly\n");
+    std::abort();
+  }
+#else
   g_current_fiber = target;
   swapcontext(&from->context_, &target->context_);
+#endif
 }
 
 void Fiber::Destroy() {

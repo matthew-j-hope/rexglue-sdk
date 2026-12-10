@@ -85,7 +85,8 @@ endfunction ()
 # of a binary that exports symbols, and lld can, so the binaries link with lld (see
 # rexglue_link_flags).
 function (rexglue_uses_large_code_model out_var)
-  if (UNIX
+  if (NOT EMSCRIPTEN
+      AND UNIX
       AND NOT APPLE
       AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"
   )
@@ -120,7 +121,14 @@ function (rexglue_cpu_flags out_var)
   )
     list(APPEND flags -march=armv8-a)
   endif ()
-  if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  if (EMSCRIPTEN)
+    # WebAssembly SIMD (SIMDe maps the guest VMX code to it), tail calls for musttail, and wasm
+    # exceptions, which C++ exceptions and the guest setjmp/longjmp use.
+    # Guest memory starts at linear address 0 (folded layout), so a null membase plus a guest
+    # address is a real pointer: keep the compiler from folding null checks on it.
+    list(APPEND flags -pthread -msimd128 -mtail-call -fwasm-exceptions -sSUPPORT_LONGJMP=wasm
+         -fno-delete-null-pointer-checks)
+  elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     list(APPEND flags -msse4.1)
   endif ()
   set(${out_var}
@@ -151,6 +159,9 @@ function (rexglue_link_flags out_var)
       list(APPEND flags -fuse-ld=lld)
     endif ()
   endif ()
+  if (EMSCRIPTEN)
+    list(APPEND flags -pthread -fwasm-exceptions -sSUPPORT_LONGJMP=wasm)
+  endif ()
   set(${out_var}
       "${flags}"
       PARENT_SCOPE
@@ -167,6 +178,7 @@ function (rexglue_apply_target_settings target_name)
   target_link_options(${target_name} PRIVATE ${link_flags})
   if (UNIX
       AND NOT APPLE
+      AND NOT EMSCRIPTEN
       AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"
   )
     target_link_options(${target_name} PRIVATE -Wl,--no-relax)

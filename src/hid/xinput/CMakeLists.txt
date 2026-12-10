@@ -1,4 +1,4 @@
-add_library(rexhid-xinput SHARED xinput_input_driver.cpp)
+add_library(rexhid-xinput ${REXGLUE_LIBRARY_TYPE} xinput_input_driver.cpp)
 add_library(rex::hid-xinput ALIAS rexhid-xinput)
 rexglue_link_host_allocator(rexhid-xinput)
 set_target_properties(

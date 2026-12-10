@@ -11,6 +11,10 @@
 
 #include <rex/ppc/hook.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -61,6 +65,24 @@ u32 XamEnableInactivityProcessing_entry([[maybe_unused]] u32 unk, [[maybe_unused
   return kernel::X_ERROR_SUCCESS;
 }
 
+namespace {
+
+/** Copies an environment variable into buffer. Returns its length, 0 when it is unset. */
+[[maybe_unused]] size_t CopyEnvironmentText(const char* name, char* buffer, size_t size) {
+#ifdef _WIN32
+  return GetEnvironmentVariableA(name, buffer, static_cast<DWORD>(size));
+#else
+  const char* value = std::getenv(name);
+  if (!value || !*value) {
+    return 0;
+  }
+  std::snprintf(buffer, size, "%s", value);
+  return std::strlen(value);
+#endif
+}
+
+}  // namespace
+
 u32 XamInputGetCapabilities_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_CAPABILITIES> caps) {
   REXXAM_TRACE("XAM XamInputGetCapabilities called: user={}, flags=0x{:X}",
                static_cast<u32>(user_index), static_cast<u32>(flags));
@@ -80,7 +102,7 @@ u32 XamInputGetCapabilities_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_C
   auto result = input->GetCapabilities(actual_user_index);
   char forced_caps_env[16] = {};
   const bool force_caps =
-      GetEnvironmentVariableA("KP_PRESS_BUTTON", forced_caps_env, sizeof(forced_caps_env)) != 0;
+      CopyEnvironmentText("KP_PRESS_BUTTON", forced_caps_env, sizeof(forced_caps_env)) != 0;
   if (!result) {
     if (force_caps) {
       X_INPUT_CAPABILITIES* out = caps;
@@ -116,7 +138,7 @@ u32 XamInputGetCapabilitiesEx_entry(u32 unk, u32 user_index, u32 flags,
   auto result = input->GetCapabilities(actual_user_index);
   char forced_caps_env[16] = {};
   const bool force_caps =
-      GetEnvironmentVariableA("KP_PRESS_BUTTON", forced_caps_env, sizeof(forced_caps_env)) != 0;
+      CopyEnvironmentText("KP_PRESS_BUTTON", forced_caps_env, sizeof(forced_caps_env)) != 0;
   if (!result) {
     if (force_caps) {
       X_INPUT_CAPABILITIES* out = caps;
@@ -138,7 +160,7 @@ namespace {
 // Forces a virtual gamepad button for menu testing without a physical pad.
 bool ApplyForcedButton(X_INPUT_STATE* out) {
   char env[16] = {};
-  if (!GetEnvironmentVariableA("KP_PRESS_BUTTON", env, sizeof(env))) {
+  if (!CopyEnvironmentText("KP_PRESS_BUTTON", env, sizeof(env))) {
     return false;
   }
   const u32 button = static_cast<u32>(std::strtoul(env, nullptr, 0));
@@ -175,7 +197,7 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, GuestPtrT<X_INPUT_STATE> i
   }
   auto result = input->GetState(actual_user_index);
   char forced_env[16] = {};
-  const bool force_button = GetEnvironmentVariableA("KP_PRESS_BUTTON", forced_env, sizeof(forced_env)) != 0;
+  const bool force_button = CopyEnvironmentText("KP_PRESS_BUTTON", forced_env, sizeof(forced_env)) != 0;
   if (!result) {
     if (force_button && input_state) {
       X_INPUT_STATE* out = input_state;

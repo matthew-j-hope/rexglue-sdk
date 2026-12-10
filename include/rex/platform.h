@@ -329,7 +329,11 @@
  * extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(__imp__NtClose) {}
  * @endcode
  */
-#if defined(REX_BUILDING_KERNEL)
+#if defined(REX_BUILDING_KERNEL) && defined(REX_STATIC_MODULES) && REX_STATIC_MODULES
+// Static builds (web) link the kernel into the program, so its guest entries are weak: a game
+// that defines the same symbol (REX_HOOK) replaces it, as it replaces the DLL export natively.
+#define REX_DETAIL_ENTRY_EXPORT __attribute__((weak))
+#elif defined(REX_BUILDING_KERNEL)
 #define REX_DETAIL_ENTRY_EXPORT REX_KERNEL_API
 #else
 #define REX_DETAIL_ENTRY_EXPORT

@@ -126,7 +126,7 @@ void LogStackCodeAddresses(const HostThreadContext& context) {
   u32 found = 0;
   for (u64 slot = sp; slot + sizeof(u64) <= limit && found < kStackScanHits; slot += sizeof(u64)) {
     u64 value = 0;
-    std::memcpy(&value, std::bit_cast<const void*>(slot), sizeof(value));
+    std::memcpy(&value, reinterpret_cast<const void*>(static_cast<uintptr_t>(slot)), sizeof(value));
     if (!value) {
       continue;
     }

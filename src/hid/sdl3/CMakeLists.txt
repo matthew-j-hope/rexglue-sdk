@@ -1,4 +1,4 @@
-add_library(rexhid-sdl3 SHARED sdl3_input_driver.cpp)
+add_library(rexhid-sdl3 ${REXGLUE_LIBRARY_TYPE} sdl3_input_driver.cpp)
 add_library(rex::hid-sdl3 ALIAS rexhid-sdl3)
 rexglue_link_host_allocator(rexhid-sdl3)
 set_target_properties(

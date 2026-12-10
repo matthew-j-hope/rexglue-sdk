@@ -18,7 +18,7 @@ namespace rex {
 namespace gpu {
 
 std::unique_ptr<RenderDocAPI> RenderDocAPI::CreateIfConnected() {
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC || REX_PLATFORM_EMSCRIPTEN
   return nullptr;
 #else
   auto renderdoc_api = std::make_unique<RenderDocAPI>(Key{});

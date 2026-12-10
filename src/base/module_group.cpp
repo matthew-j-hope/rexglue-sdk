@@ -16,6 +16,28 @@
 
 namespace rex {
 
+namespace detail {
+
+namespace {
+StaticModule* g_static_modules = nullptr;
+}  // namespace
+
+void RegisterStaticModule(StaticModule& module) {
+  module.next = g_static_modules;
+  g_static_modules = &module;
+}
+
+const StaticModule* FindStaticModule(std::string_view name) {
+  for (const StaticModule* module = g_static_modules; module; module = module->next) {
+    if (name == module->name) {
+      return module;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace detail
+
 namespace {
 
 /** The build of the SDK this host was compiled from. */
@@ -23,6 +45,8 @@ constexpr std::string_view kHostBuild = REXGLUE_BUILD_IDENTITY;
 
 struct Entry {
   platform::DynamicLibrary library;
+  /** Linked into the host binary (REX_STATIC_MODULES) rather than loaded from a file. */
+  bool linked = false;
   std::vector<InterfaceType> types;
   IModule* module = nullptr;
   CreateInterfaceFn create = nullptr;
@@ -548,36 +572,49 @@ void ModuleGroup::Observe(std::function<void(IModule&, bool)> observer) {
 
 Result<void> ModuleGroup::Load(std::string_view module_name) {
   if (std::ranges::any_of(state_->entries, [&](const std::unique_ptr<Entry>& entry) {
-        return static_cast<bool>(entry->library) && entry->label == module_name;
+        return (static_cast<bool>(entry->library) || entry->linked) && entry->label == module_name;
       })) {
     return Ok();
   }
-  std::vector<std::filesystem::path> folders;
-  const std::filesystem::path file =
-      detail::FindLibraryFile(detail::ModuleFileName(module_name), folders);
-  if (file.empty()) {
-    std::string tried;
-    for (const std::filesystem::path& folder : folders) {
-      tried += std::format("{}'{}'", tried.empty() ? "" : ", ", folder.string());
-    }
-    return Err(ErrorCategory::kModule,
-               std::format("module '{}' not found in {}", module_name, tried));
-  }
   auto entry = std::make_unique<Entry>();
   entry->label = std::string(module_name);
-  if (!entry->library.Load(file, platform::SymbolResolution::kImmediate)) {
-    return Err(ErrorCategory::kModule, state_->WithBuilds(std::format(
-                                           "module '{}' failed to load from '{}', {}", module_name,
-                                           file.string(), entry->library.GetLastError())));
-  }
-  using IdentityFn = const char* (*)();
-  if (auto identity = entry->library.GetSymbol<IdentityFn>(kBuildIdentitySymbol)) {
-    if (const char* build = identity()) {
+  std::filesystem::path file;
+  CreateInterfaceFn create = nullptr;
+  EnumerateInterfacesFn enumerate = nullptr;
+  if (const detail::StaticModule* linked = detail::FindStaticModule(module_name)) {
+    entry->linked = true;
+    file = "(linked)";
+    if (const char* build = linked->build_identity()) {
       entry->build = build;
     }
+    create = linked->create;
+    enumerate = linked->enumerate;
+  } else {
+    std::vector<std::filesystem::path> folders;
+    file = detail::FindLibraryFile(detail::ModuleFileName(module_name), folders);
+    if (file.empty()) {
+      std::string tried;
+      for (const std::filesystem::path& folder : folders) {
+        tried += std::format("{}'{}'", tried.empty() ? "" : ", ", folder.string());
+      }
+      return Err(ErrorCategory::kModule,
+                 std::format("module '{}' not found in {}", module_name, tried));
+    }
+    if (!entry->library.Load(file, platform::SymbolResolution::kImmediate)) {
+      return Err(ErrorCategory::kModule,
+                 state_->WithBuilds(std::format("module '{}' failed to load from '{}', {}",
+                                                module_name, file.string(),
+                                                entry->library.GetLastError())));
+    }
+    using IdentityFn = const char* (*)();
+    if (auto identity = entry->library.GetSymbol<IdentityFn>(kBuildIdentitySymbol)) {
+      if (const char* build = identity()) {
+        entry->build = build;
+      }
+    }
+    create = entry->library.GetSymbol<CreateInterfaceFn>(kCreateInterfaceSymbol);
+    enumerate = entry->library.GetSymbol<EnumerateInterfacesFn>(kEnumerateInterfacesSymbol);
   }
-  auto create = entry->library.GetSymbol<CreateInterfaceFn>(kCreateInterfaceSymbol);
-  auto enumerate = entry->library.GetSymbol<EnumerateInterfacesFn>(kEnumerateInterfacesSymbol);
   if (!create || !enumerate) {
     return Err(ErrorCategory::kModule,
                state_->WithBuilds(

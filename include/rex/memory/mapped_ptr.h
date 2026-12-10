@@ -21,6 +21,9 @@
 
 #include <rex/platform.h>
 #include <rex/types.h>
+#if REX_PLATFORM_EMSCRIPTEN
+#include <rex/ppc/guest_memory.h>
+#endif
 
 namespace rex::memory {
 
@@ -391,7 +394,12 @@ namespace rex::memory {
 /** Translates a guest address to a host pointer with the arithmetic recompiled code uses. */
 template <typename T = u8*>
 inline T GuestPtr(u8* base, u32 guest_address) noexcept {
+#if REX_PLATFORM_EMSCRIPTEN
+  // The folded layout (rex/ppc/guest_memory.h): one copy of physical memory, at 0xA0000000.
+  return reinterpret_cast<T>(base + rex::ppc::FoldGuestAddress(guest_address));
+#else
   return reinterpret_cast<T>(base + guest_address + detail::PhysicalHostOffset(guest_address));
+#endif
 }
 
 /**
