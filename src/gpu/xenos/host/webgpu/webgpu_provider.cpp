@@ -197,6 +197,8 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
            wgpu::FeatureName::DualSourceBlending,
            wgpu::FeatureName::IndirectFirstInstance,
            wgpu::FeatureName::Depth32FloatStencil8,
+           // Renderable 16-bit snorm, for the clamping of Xenos 16-bit fixed-point targets.
+           wgpu::FeatureName::TextureFormatsTier1,
        }) {
     if (adapter.HasFeature(feature)) {
       features.push_back(feature);

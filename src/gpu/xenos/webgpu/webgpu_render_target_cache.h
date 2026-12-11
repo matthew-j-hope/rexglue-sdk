@@ -103,7 +103,7 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   u64 GetClearCount() const { return clear_count_; }
   u64 GetClearSkippedCount() const { return clear_skipped_count_; }
 
-  static wgpu::TextureFormat GetColorFormat(xenos::ColorRenderTargetFormat format);
+  wgpu::TextureFormat GetColorFormat(xenos::ColorRenderTargetFormat format) const;
   wgpu::TextureFormat GetDepthFormat(xenos::DepthRenderTargetFormat format) const;
   /** The host has no 2x MSAA, so 2x render targets have 4 samples. */
   static u32 GetSampleCount(xenos::MSAASamples msaa_samples) {
@@ -134,6 +134,11 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   WebGPUCommandProcessor& command_processor_;
   IPhysicalMemory& memory_;
   bool depth_float32_supported_ = false;
+  /**
+   * Renderable 16-bit snorm (texture-formats-tier1). Without it, 16-bit fixed-point targets are
+   * float16, which neither clamps to -32...32 nor turns NaN into 0 as the guest does.
+   */
+  bool snorm16_supported_ = false;
   wgpu::ShaderModule clear_shader_;
   wgpu::PipelineLayout clear_pipeline_layout_;
   std::map<std::pair<u32, u32>, wgpu::RenderPipeline> clear_pipelines_;

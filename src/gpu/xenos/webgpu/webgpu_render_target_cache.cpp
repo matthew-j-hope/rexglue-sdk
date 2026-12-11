@@ -99,6 +99,10 @@ WebGPURenderTargetCache::WebGPURenderTargetCache(WebGPUCommandProcessor& command
 WebGPURenderTargetCache::~WebGPURenderTargetCache() { Shutdown(); }
 
 bool WebGPURenderTargetCache::Initialize() {
+  snorm16_supported_ = command_processor_.GetProvider().GetDevice().HasFeature(
+      wgpu::FeatureName::TextureFormatsTier1);
+  REXGPU_INFO("WebGPU: 16-bit fixed-point render targets as {}",
+              snorm16_supported_ ? "snorm" : "float16 (no texture-formats-tier1)");
   depth_float32_supported_ = command_processor_.GetProvider().GetDevice().HasFeature(
       wgpu::FeatureName::Depth32FloatStencil8);
   InitializeCommon();
@@ -159,7 +163,8 @@ void WebGPURenderTargetCache::Shutdown() {
   ShutdownCommon();
 }
 
-wgpu::TextureFormat WebGPURenderTargetCache::GetColorFormat(xenos::ColorRenderTargetFormat format) {
+wgpu::TextureFormat WebGPURenderTargetCache::GetColorFormat(
+    xenos::ColorRenderTargetFormat format) const {
   switch (format) {
     case xenos::ColorRenderTargetFormat::k_8_8_8_8:
     case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
@@ -168,14 +173,18 @@ wgpu::TextureFormat WebGPURenderTargetCache::GetColorFormat(xenos::ColorRenderTa
     case xenos::ColorRenderTargetFormat::k_2_10_10_10:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
       return wgpu::TextureFormat::RGB10A2Unorm;
+    // Fixed-point 16 bits hold -32...32 scaled to -1...1 by the exponent bias. As snorm
+    // (like Vulkan), the output clamps and NaN becomes 0; the float16 fallback does neither,
+    // so feedback effects can run away to infinity and NaN (green frames in the intro).
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+      return snorm16_supported_ ? wgpu::TextureFormat::RGBA16Snorm
+                                : wgpu::TextureFormat::RGBA16Float;
+    case xenos::ColorRenderTargetFormat::k_16_16:
+      return snorm16_supported_ ? wgpu::TextureFormat::RG16Snorm : wgpu::TextureFormat::RG16Float;
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
-    case xenos::ColorRenderTargetFormat::k_16_16_16_16:
     case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
-      // No 16-bit normalized formats in core WebGPU: fixed-point 16 bits are stored as float,
-      // scaled to -1...1 by the exponent bias like the Vulkan fallback.
       return wgpu::TextureFormat::RGBA16Float;
-    case xenos::ColorRenderTargetFormat::k_16_16:
     case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
       return wgpu::TextureFormat::RG16Float;
     case xenos::ColorRenderTargetFormat::k_32_FLOAT:
