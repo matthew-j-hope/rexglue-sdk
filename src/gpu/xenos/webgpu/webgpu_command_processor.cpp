@@ -126,6 +126,7 @@ void WebGPUCommandProcessor::ShutdownContext() {
   if (draws_ready_ || draws_pipeline_failed_) {
     REXGPU_INFO("WebGPU: {} draws, {} without a pipeline", draws_ready_, draws_pipeline_failed_);
   }
+  pending_memexport_readbacks_.clear();
   last_resolve_texture_ = nullptr;
   swap_pipeline_ = nullptr;
   swap_shader_ = nullptr;
@@ -245,8 +246,10 @@ void WebGPUCommandProcessor::Submit() {
 }
 
 void WebGPUCommandProcessor::PrepareForWait() {
-  // The guest may wait on work that reads what was uploaded; send it before sleeping.
+  // The guest may wait on work that reads what was uploaded; send it before sleeping. The guest
+  // may also read memexport results once the GPU looks idle.
   if (provider_) {
+    FlushMemExportReadbacks();
     Submit();
   }
   CommandProcessor::PrepareForWait();
@@ -742,27 +745,55 @@ void WebGPUCommandProcessor::ReadbackMemExport(
                                readback, offset, size);
     offset += size;
   }
-  Submit();
-  bool mapped = false;
-  provider_->Wait(readback.MapAsync(wgpu::MapMode::Read, 0, descriptor.size,
-                                    wgpu::CallbackMode::WaitAnyOnly,
-                                    [&mapped](wgpu::MapAsyncStatus status, wgpu::StringView) {
-                                      mapped = status == wgpu::MapAsyncStatus::Success;
-                                    }));
-  if (!mapped) {
-    REXGPU_ERROR("WebGPU: failed to map a memexport readback buffer");
+  pending_memexport_readbacks_.push_back({std::move(readback), descriptor.size, ranges});
+  ++memexport_readbacks_;
+}
+
+void WebGPUCommandProcessor::FlushMemExportReadbacks() {
+  if (pending_memexport_readbacks_.empty()) {
     return;
   }
-  const u8* source = static_cast<const u8*>(readback.GetConstMappedRange(0, descriptor.size));
-  for (const draw_state::MemExportRange& range : ranges) {
-    if (u8* destination = GetPhysicalForWrite(physical_memory_, range.base_address_dwords << 2,
-                                              range.size_bytes)) {
-      std::memcpy(destination, source, range.size_bytes);
-    }
-    source += rex::RoundUpPow2(u64(range.size_bytes), u64(4));
+  ProfileScope profile(profile_us_, kProfileReadback);
+  Submit();
+  // Map all, then wait in order: the later ones are usually done once the first is.
+  std::vector<wgpu::Future> futures;
+  std::vector<u8> mapped(pending_memexport_readbacks_.size(), 0);
+  futures.reserve(pending_memexport_readbacks_.size());
+  for (size_t i = 0; i < pending_memexport_readbacks_.size(); ++i) {
+    PendingMemExportReadback& readback = pending_memexport_readbacks_[i];
+    u8* mapped_flag = &mapped[i];
+    futures.push_back(readback.buffer.MapAsync(
+        wgpu::MapMode::Read, 0, readback.size, wgpu::CallbackMode::WaitAnyOnly,
+        [mapped_flag](wgpu::MapAsyncStatus status, wgpu::StringView) {
+          *mapped_flag = status == wgpu::MapAsyncStatus::Success;
+        }));
   }
-  readback.Unmap();
-  ++memexport_readbacks_;
+  for (size_t i = 0; i < pending_memexport_readbacks_.size(); ++i) {
+    PendingMemExportReadback& readback = pending_memexport_readbacks_[i];
+    provider_->Wait(futures[i]);
+    if (!mapped[i]) {
+      REXGPU_ERROR("WebGPU: failed to map a memexport readback buffer");
+      continue;
+    }
+    const u8* source =
+        static_cast<const u8*>(readback.buffer.GetConstMappedRange(0, readback.size));
+    for (const draw_state::MemExportRange& range : readback.ranges) {
+      if (u8* destination = GetPhysicalForWrite(physical_memory_, range.base_address_dwords << 2,
+                                                range.size_bytes)) {
+        std::memcpy(destination, source, range.size_bytes);
+      }
+      source += rex::RoundUpPow2(u64(range.size_bytes), u64(4));
+    }
+    readback.buffer.Unmap();
+  }
+  pending_memexport_readbacks_.clear();
+  ++memexport_readback_flushes_;
+}
+
+void WebGPUCommandProcessor::MakeGpuWritesVisible() {
+  if (provider_) {
+    FlushMemExportReadbacks();
+  }
 }
 
 WebGPUCommandProcessor::ConstantPage* WebGPUCommandProcessor::GetConstantPage(size_t index) {
@@ -1194,6 +1225,7 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (!graphics_system_ || !provider_) {
     return;
   }
+  FlushMemExportReadbacks();
   ProfileScope profile(profile_us_, kProfileSwap);
   Submit();
   primitive_processor_->EndFrame();
@@ -1207,13 +1239,13 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
     REXGPU_INFO(
         "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} without a target ({} with pixel memexport), "
         "{} unsupported, {} "
-        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back; {} pipelines; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
+        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back in {} waits; {} pipelines; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
         draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_no_target_,
         draws_no_target_memexport_,
         draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
-        draws_memexport_pixel_, memexport_readbacks_,
+        draws_memexport_pixel_, memexport_readbacks_, memexport_readback_flushes_,
         pipeline_cache_->GetPipelineCount(),
         render_target_cache_->GetClearCount(), render_target_cache_->GetClearSkippedCount(),
         render_target_cache_->GetTransferCount(), render_target_cache_->GetTransferSkippedCount(),

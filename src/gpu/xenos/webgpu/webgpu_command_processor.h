@@ -101,10 +101,14 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   bool EnsureRenderPass();
   bool EnsureMemExportBuffer();
   /**
-   * Copies memexport destinations from the shared memory buffer back to guest memory, waiting
-   * for the GPU (the title reads some results, such as Kinect depth, on the CPU).
+   * Records copies of memexport destinations from the shared memory buffer to a readback buffer
+   * (the title reads some results, such as Kinect depth, on the CPU). They reach guest memory in
+   * FlushMemExportReadbacks, when the guest can next see GPU progress.
    */
   void ReadbackMemExport(const std::vector<draw_state::MemExportRange>& ranges);
+  /** Waits for the recorded memexport readbacks and copies them to guest memory, in order. */
+  void FlushMemExportReadbacks();
+  void MakeGpuWritesVisible() override;
   /** Runs the memexport of a vertex shader as a compute shader, one invocation per vertex. */
   void IssueVertexMemExport(const WebGPUShader& vertex_shader,
                             WebGPUShader::WebGPUTranslation& compute_translation,
@@ -228,6 +232,13 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 draws_memexport_vertex_ = 0;
   u64 draws_memexport_pixel_ = 0;
   u64 memexport_readbacks_ = 0;
+  u64 memexport_readback_flushes_ = 0;
+  struct PendingMemExportReadback {
+    wgpu::Buffer buffer;
+    u64 size;
+    std::vector<draw_state::MemExportRange> ranges;
+  };
+  std::vector<PendingMemExportReadback> pending_memexport_readbacks_;
 
   // Command processor thread time per section, printed with the stats every 600 swaps.
   enum ProfileSection : u32 {

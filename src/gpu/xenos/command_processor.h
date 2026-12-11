@@ -262,6 +262,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
    * from the WAIT_REG_MEM loop.
    */
   virtual void SyncCoherency();
+  /**
+   * Called before the guest CPU can observe that the GPU has progressed (memory writes, events,
+   * interrupts): a backend that defers copying GPU results to guest memory must finish it here.
+   */
+  virtual void MakeGpuWritesVisible() {}
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
 

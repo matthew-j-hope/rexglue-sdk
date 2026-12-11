@@ -364,6 +364,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
     if ((1 << scratch_reg) & regs.values[std::to_underlying(xenos::Register::SCRATCH_UMSK)]) {
       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
       u32 mem_addr = scratch_addr + (scratch_reg * 4);
+      MakeGpuWritesVisible();
       StoreReleaseHost(physical_memory_, mem_addr, value);
     }
   } else {
@@ -880,6 +881,7 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader,
                                                     [[maybe_unused]] u32 packet,
                                                     [[maybe_unused]] u32 count) {
+  MakeGpuWritesVisible();
   REX_PROFILE_SCOPE("gpu");
 
   u32 cpu_mask = reader->ReadAndSwap<u32>();
@@ -1059,6 +1061,7 @@ bool CommandProcessor::ExecutePacketType3_REG_RMW(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
                                                      [[maybe_unused]] u32 packet,
                                                      [[maybe_unused]] u32 count) {
+  MakeGpuWritesVisible();
   u32 reg_addr = reader->ReadAndSwap<u32>();
   u32 mem_addr = reader->ReadAndSwap<u32>();
 
@@ -1074,6 +1077,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
 
 bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
                                                     [[maybe_unused]] u32 packet, u32 count) {
+  MakeGpuWritesVisible();
   u32 write_addr = reader->ReadAndSwap<u32>();
   for (u32 i = 0; i < count - 1; i++) {
     u32 write_data = reader->ReadAndSwap<u32>();
@@ -1091,6 +1095,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
                                                      [[maybe_unused]] u32 packet,
                                                      [[maybe_unused]] u32 count) {
+  MakeGpuWritesVisible();
   u32 wait_info = reader->ReadAndSwap<u32>();
   u32 poll_reg_addr = reader->ReadAndSwap<u32>();
   u32 ref = reader->ReadAndSwap<u32>();
@@ -1165,6 +1170,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* reader,
                                                           [[maybe_unused]] u32 packet,
                                                           [[maybe_unused]] u32 count) {
+  MakeGpuWritesVisible();
   u32 initiator = reader->ReadAndSwap<u32>();
   u32 address = reader->ReadAndSwap<u32>();
   u32 value = reader->ReadAndSwap<u32>();
@@ -1186,6 +1192,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader,
                                                           [[maybe_unused]] u32 packet,
                                                           [[maybe_unused]] u32 count) {
+  MakeGpuWritesVisible();
   u32 initiator = reader->ReadAndSwap<u32>();
   u32 address = reader->ReadAndSwap<u32>();
   WriteRegister(std::to_underlying(xenos::Register::VGT_EVENT_INITIATOR), initiator & 0x3F);
@@ -1222,6 +1229,7 @@ void CommandProcessor::WriteSampleCounts(xenos::DepthSampleCounts& counts, u32 s
 
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
                                                           [[maybe_unused]] u32 packet, u32 count) {
+  MakeGpuWritesVisible();
   REX_ASSERT(count == 1);
   u32 initiator = reader->ReadAndSwap<u32>();
   WriteRegister(std::to_underlying(xenos::Register::VGT_EVENT_INITIATOR), initiator & 0x3F);
