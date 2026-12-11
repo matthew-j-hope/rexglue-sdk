@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -223,6 +224,32 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 draws_memexport_vertex_ = 0;
   u64 draws_memexport_pixel_ = 0;
   u64 memexport_readbacks_ = 0;
+
+  // Command processor thread time per section, printed with the stats every 600 swaps.
+  enum ProfileSection : u32 {
+    kProfileDraw,
+    kProfileTextures,
+    kProfileRenderTargets,
+    kProfileReadback,
+    kProfileCopy,
+    kProfileSubmit,
+    kProfileSwap,
+    kProfileCount,
+  };
+  struct ProfileScope {
+    ProfileScope(std::array<u64, kProfileCount>& totals, ProfileSection section)
+        : totals_(totals), section_(section), start_(std::chrono::steady_clock::now()) {}
+    ~ProfileScope() {
+      totals_[section_] += u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - start_)
+                                   .count());
+    }
+    std::array<u64, kProfileCount>& totals_;
+    ProfileSection section_;
+    std::chrono::steady_clock::time_point start_;
+  };
+  std::array<u64, kProfileCount> profile_us_{};
+  std::chrono::steady_clock::time_point profile_start_ = std::chrono::steady_clock::now();
   wgpu::ShaderModule swap_shader_;
   wgpu::RenderPipeline swap_pipeline_;
   wgpu::TextureFormat swap_pipeline_format_ = wgpu::TextureFormat::Undefined;

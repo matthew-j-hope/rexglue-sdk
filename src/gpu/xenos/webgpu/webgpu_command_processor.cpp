@@ -228,6 +228,7 @@ bool WebGPUCommandProcessor::EnsureRenderPass() {
 }
 
 void WebGPUCommandProcessor::Submit() {
+  ProfileScope profile(profile_us_, kProfileSubmit);
   EndRenderPass();
   FlushConstantsBeforeSubmit();
   if (!command_encoder_) {
@@ -258,6 +259,7 @@ Shader* WebGPUCommandProcessor::LoadShader(xenos::ShaderType shader_type, u32,
 }
 
 bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, bool) {
+  ProfileScope profile_draw(profile_us_, kProfileDraw);
   if (!shared_memory_) {
     return true;
   }
@@ -385,7 +387,10 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
   // Texture loads record compute passes and copies, so they come before the render pass.
-  texture_cache_->RequestTextures(used_texture_mask);
+  {
+    ProfileScope profile(profile_us_, kProfileTextures);
+    texture_cache_->RequestTextures(used_texture_mask);
+  }
   // The CPU data must be in the pages that memexport leaves partly untouched.
   for (const auto* ranges : {&memexport_ranges_vertex, &memexport_ranges_pixel}) {
     for (const draw_state::MemExportRange& range : *ranges) {
@@ -444,8 +449,13 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   }
 
   // Everything recorded outside the render pass (uploads) is done; the pass opens below.
-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
+  bool render_targets_updated;
+  {
+    ProfileScope profile(profile_us_, kProfileRenderTargets);
+    render_targets_updated = render_target_cache_->Update(
+        is_rasterization_done, normalized_depth_control, normalized_color_mask, *vertex_shader);
+  }
+  if (!render_targets_updated) {
     REXGPU_WARN("WebGPU: failed to update the render targets");
     return false;
   }
@@ -699,6 +709,7 @@ void WebGPUCommandProcessor::ReadbackMemExport(
   if (!IsReadbackMemexportEnabled() || ranges.empty()) {
     return;
   }
+  ProfileScope profile(profile_us_, kProfileReadback);
   u64 total_size = 0;
   for (const draw_state::MemExportRange& range : ranges) {
     total_size += range.size_bytes;
@@ -954,6 +965,7 @@ bool WebGPUCommandProcessor::IssueCopy() {
   if (!render_target_cache_) {
     return true;
   }
+  ProfileScope profile(profile_us_, kProfileCopy);
   u32 written_address, written_length;
   if (!render_target_cache_->Resolve(*shared_memory_, *texture_cache_, written_address,
                                      written_length)) {
@@ -1132,6 +1144,7 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (!graphics_system_ || !provider_) {
     return;
   }
+  ProfileScope profile(profile_us_, kProfileSwap);
   Submit();
   primitive_processor_->EndFrame();
   // Dawn keeps objects alive while submitted work uses them, so textures may go at once.
@@ -1158,6 +1171,19 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
         last_resolve_texture_ ? last_resolve_texture_.GetHeight() : 0,
         last_resolve_texture_ ? static_cast<u32>(last_resolve_texture_.GetFormat()) : 0,
         last_resolve_texture_ ? last_resolve_texture_.GetSampleCount() : 0);
+    // Draw includes textures, render targets and readbacks of draws; swap includes its submit.
+    const auto now = std::chrono::steady_clock::now();
+    const u64 wall_us = u64(
+        std::chrono::duration_cast<std::chrono::microseconds>(now - profile_start_).count());
+    REXGPU_INFO(
+        "WebGPU profile, ms per swap over {} ms: draw {:.2f} (textures {:.2f}, render targets "
+        "{:.2f}, readback {:.2f}), copy {:.2f}, submit {:.2f}, swap {:.2f}",
+        wall_us / 1000, profile_us_[kProfileDraw] / 600000.0,
+        profile_us_[kProfileTextures] / 600000.0, profile_us_[kProfileRenderTargets] / 600000.0,
+        profile_us_[kProfileReadback] / 600000.0, profile_us_[kProfileCopy] / 600000.0,
+        profile_us_[kProfileSubmit] / 600000.0, profile_us_[kProfileSwap] / 600000.0);
+    profile_us_.fill(0);
+    profile_start_ = now;
   }
   if (verify_shared_memory_interval_ && swap_count_ % verify_shared_memory_interval_ == 0) {
     shared_memory_->VerifyValidPages();
