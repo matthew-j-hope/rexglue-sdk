@@ -32,6 +32,7 @@
 #include "gpu/xenos/host/webgpu/webgpu_settings.h"
 #include "gpu/xenos/host/webgpu/webgpu_upload_buffer_pool.h"
 #include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/physical_memory.h"
 #include "gpu/xenos/pipeline/shader/spirv_system_constants.h"
 #include "gpu/xenos/webgpu/webgpu_pipeline_cache.h"
 #include "gpu/xenos/webgpu/webgpu_primitive_processor.h"
@@ -587,6 +588,7 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
       shared_memory_->RangeWrittenByGPU(range.base_address_dwords << 2, range.size_bytes);
     }
     ++draws_memexport_pixel_;
+    ReadbackMemExport(memexport_ranges_pixel);
   }
   if (render_target_cache_->GetLastUpdateRenderTargets()[1] &&
       provider_->GetSettings().present_render_target.Get() == 2) {
@@ -689,6 +691,60 @@ void WebGPUCommandProcessor::IssueVertexMemExport(
     shared_memory_->RangeWrittenByGPU(range.base_address_dwords << 2, range.size_bytes);
   }
   ++draws_memexport_vertex_;
+  ReadbackMemExport(ranges);
+}
+
+void WebGPUCommandProcessor::ReadbackMemExport(
+    const std::vector<draw_state::MemExportRange>& ranges) {
+  if (!IsReadbackMemexportEnabled() || ranges.empty()) {
+    return;
+  }
+  u64 total_size = 0;
+  for (const draw_state::MemExportRange& range : ranges) {
+    total_size += range.size_bytes;
+  }
+  if (!total_size) {
+    return;
+  }
+  // Each copy is a multiple of 4 bytes at a 4-byte offset: the ranges are in dwords.
+  wgpu::BufferDescriptor descriptor{};
+  descriptor.label = "xe_memexport_readback";
+  descriptor.size = rex::RoundUpPow2(total_size, u64(4));
+  descriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
+  wgpu::Buffer readback = provider_->GetDevice().CreateBuffer(&descriptor);
+  if (!readback) {
+    return;
+  }
+  EndRenderPass();
+  const wgpu::CommandEncoder& encoder = EnsureCommandEncoder();
+  u64 offset = 0;
+  for (const draw_state::MemExportRange& range : ranges) {
+    const u64 size = rex::RoundUpPow2(u64(range.size_bytes), u64(4));
+    encoder.CopyBufferToBuffer(shared_memory_->GetBuffer(), u64(range.base_address_dwords) << 2,
+                               readback, offset, size);
+    offset += size;
+  }
+  Submit();
+  bool mapped = false;
+  provider_->Wait(readback.MapAsync(wgpu::MapMode::Read, 0, descriptor.size,
+                                    wgpu::CallbackMode::WaitAnyOnly,
+                                    [&mapped](wgpu::MapAsyncStatus status, wgpu::StringView) {
+                                      mapped = status == wgpu::MapAsyncStatus::Success;
+                                    }));
+  if (!mapped) {
+    REXGPU_ERROR("WebGPU: failed to map a memexport readback buffer");
+    return;
+  }
+  const u8* source = static_cast<const u8*>(readback.GetConstMappedRange(0, descriptor.size));
+  for (const draw_state::MemExportRange& range : ranges) {
+    if (u8* destination = GetPhysicalForWrite(physical_memory_, range.base_address_dwords << 2,
+                                              range.size_bytes)) {
+      std::memcpy(destination, source, range.size_bytes);
+    }
+    source += rex::RoundUpPow2(u64(range.size_bytes), u64(4));
+  }
+  readback.Unmap();
+  ++memexport_readbacks_;
 }
 
 WebGPUCommandProcessor::ConstantPage* WebGPUCommandProcessor::GetConstantPage(size_t index) {
@@ -1087,11 +1143,11 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
         "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} unsupported, {} "
-        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport; {} pipelines; {} clears, {} skipped; {} resolve copies, {} skipped; "
+        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back; {} pipelines; {} clears, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
         draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
-        draws_memexport_pixel_,
+        draws_memexport_pixel_, memexport_readbacks_,
         pipeline_cache_->GetPipelineCount(),
         render_target_cache_->GetClearCount(), render_target_cache_->GetClearSkippedCount(),
         render_target_cache_->GetResolveCopyCount(),

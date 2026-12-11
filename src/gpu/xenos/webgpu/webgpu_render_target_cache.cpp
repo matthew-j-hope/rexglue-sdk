@@ -481,10 +481,16 @@ void WebGPURenderTargetCache::ClearRectangle(WebGPURenderTarget& render_target,
         components[3] = f64((guest_clear_value >> 30) & 0x3) / 3.0;
         break;
       case xenos::ColorRenderTargetFormat::k_16_16:
-      case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
       case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+        // Fixed-point -32...32, stored as float divided by 32 (the exponent bias), so the
+        // guest's 16-bit value reads as snorm.
+        for (u32 j = 0; j < 4; ++j) {
+          components[j] = std::max(
+              f64(static_cast<i16>((guest_clear_value >> (j * 16)) & 0xFFFF)) / 32767.0, -1.0);
+        }
+        break;
+      case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
       case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
-        // All stored as float here; like the Vulkan float fallback, the bits are read as half.
         for (u32 j = 0; j < 4; ++j) {
           components[j] =
               xenos::HalfToFloat(static_cast<u16>((guest_clear_value >> (j * 16)) & 0xFFFF));
@@ -623,12 +629,19 @@ wgpu::ComputePipeline WebGPURenderTargetCache::GetDumpPipeline(const RenderTarge
             "  let a = u32(saturate(color.a) * 3.0 + 0.5);\n"
             "  let packed = c.r | (c.g << 10u) | (c.b << 20u) | (a << 30u);\n";
         break;
+      // Fixed-point targets hold the value divided by 32 (the exponent bias): the guest's
+      // 16-bit fixed-point -32...32 is that as snorm.
       case xenos::ColorRenderTargetFormat::k_16_16:
+        pack = "  let packed = pack2x16snorm(color.rg);\n";
+        break;
       case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
-        // All 16-bit formats are float here, as the Vulkan float fallback stores them.
         pack = "  let packed = pack2x16float(color.rg);\n";
         break;
       case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+        pack =
+            "  let packed = pack2x16snorm(color.rg);\n"
+            "  let packed_1 = pack2x16snorm(color.ba);\n";
+        break;
       case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
         pack =
             "  let packed = pack2x16float(color.rg);\n"

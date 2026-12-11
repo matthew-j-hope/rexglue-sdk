@@ -35,6 +35,7 @@ namespace shaders {
 #include "../shaders/vulkan_spirv/texture_load_32bpb_cs.h"
 #include "../shaders/vulkan_spirv/texture_load_64bpb_cs.h"
 #include "../shaders/vulkan_spirv/texture_load_8bpb_cs.h"
+#include "../shaders/vulkan_spirv/texture_load_dxt3aas1111_argb4_cs.h"
 #include "../shaders/vulkan_spirv/texture_load_bgrg8_rgb8_cs.h"
 #include "../shaders/vulkan_spirv/texture_load_ctx1_cs.h"
 #include "../shaders/vulkan_spirv/texture_load_depth_float_cs.h"
@@ -97,6 +98,7 @@ WebGPUTextureCache::GetLoadShaderCode() {
   REX_WG_LOAD_SHADER(kLoadShaderIndexDXT5ToRGBA8, kTextureLoadDXT5RGBA8CS);
   REX_WG_LOAD_SHADER(kLoadShaderIndexDXNToRG8, kTextureLoadDXNRG8CS);
   REX_WG_LOAD_SHADER(kLoadShaderIndexDXT3A, kTextureLoadDXT3ACS);
+  REX_WG_LOAD_SHADER(kLoadShaderIndexDXT3AAs1111ToARGB4, kTextureLoadDXT3AAS1111ARGB4CS);
   REX_WG_LOAD_SHADER(kLoadShaderIndexDXT5AToR8, kTextureLoadDXT5AR8CS);
   REX_WG_LOAD_SHADER(kLoadShaderIndexCTX1, kTextureLoadCTX1CS);
   REX_WG_LOAD_SHADER(kLoadShaderIndexDepthUnorm, kTextureLoadDepthUNormCS);
@@ -215,6 +217,20 @@ void WebGPUTextureCache::InitializeHostFormats() {
       {kLoadShaderIndexRG16SNormToFloat, F::RG16Float}, xenos::REXGPU_SWIZZLE_RGGG);
   set(X::k_16_16_16_16, {kLoadShaderIndexRGBA16UNormToFloat, F::RGBA16Float},
       {kLoadShaderIndexRGBA16SNormToFloat, F::RGBA16Float}, xenos::REXGPU_SWIZZLE_RGBA);
+  // Float16 keeps only 11 bits of 16-bit fixed-point data, which the Kinect depth needs whole:
+  // where float32 can be filtered, load raw and widen to float32 instead.
+  if (command_processor_.GetProvider().GetDevice().HasFeature(
+          wgpu::FeatureName::Float32Filterable)) {
+    set(X::k_16, {kLoadShaderIndex16bpb, F::R32Float, false, Expand::kUNorm16},
+        {kLoadShaderIndex16bpb, F::R32Float, false, Expand::kSNorm16},
+        xenos::REXGPU_SWIZZLE_RRRR);
+    set(X::k_16_16, {kLoadShaderIndex32bpb, F::RG32Float, false, Expand::kUNorm16},
+        {kLoadShaderIndex32bpb, F::RG32Float, false, Expand::kSNorm16},
+        xenos::REXGPU_SWIZZLE_RGGG);
+    set(X::k_16_16_16_16, {kLoadShaderIndex64bpb, F::RGBA32Float, false, Expand::kUNorm16},
+        {kLoadShaderIndex64bpb, F::RGBA32Float, false, Expand::kSNorm16},
+        xenos::REXGPU_SWIZZLE_RGBA);
+  }
   set(X::k_16_EXPAND, {kLoadShaderIndex16bpb, F::R16Float}, {kLoadShaderIndex16bpb, F::R16Float},
       xenos::REXGPU_SWIZZLE_RRRR);
   set(X::k_16_16_EXPAND, {kLoadShaderIndex32bpb, F::RG16Float},
@@ -250,6 +266,11 @@ void WebGPUTextureCache::InitializeHostFormats() {
   set(X::k_11_11_10_AS_16_16_16_16, {kLoadShaderIndexR10G11B11ToRGBA16, F::RGBA16Float},
       {kLoadShaderIndexR10G11B11ToRGBA16SNorm, F::RGBA16Float}, xenos::REXGPU_SWIZZLE_RGBB);
   set(X::k_DXT3A, {kLoadShaderIndexDXT3A, F::R8Unorm}, none, xenos::REXGPU_SWIZZLE_RRRR);
+  // No 4:4:4:4 formats in WebGPU: loaded as B4G4R4A4 like Vulkan, expanded to RGBA8 in a
+  // second pass.
+  set(X::k_DXT3A_AS_1_1_1_1,
+      {kLoadShaderIndexDXT3AAs1111ToARGB4, F::RGBA8Unorm, false, Expand::kARGB4}, none,
+      xenos::REXGPU_SWIZZLE_RGBA);
   set(X::k_DXT5A, {kLoadShaderIndex64bpb, F::BC4RUnorm, true}, none,
       xenos::REXGPU_SWIZZLE_RRRR);
   set(X::k_CTX1, {kLoadShaderIndexCTX1, F::RG8Unorm}, none, xenos::REXGPU_SWIZZLE_RGGG);
@@ -391,6 +412,61 @@ std::unique_ptr<TextureCache::Texture> WebGPUTextureCache::CreateTexture(Texture
   return std::make_unique<WebGPUTexture>(*this, key, std::move(texture), std::move(view), memory);
 }
 
+wgpu::ComputePipeline WebGPUTextureCache::GetExpandPipeline() {
+  if (expand_pipeline_) {
+    return expand_pipeline_;
+  }
+  // Each row holds pitch / 4 16-bit elements at its start, widened in place of a 32-bit row.
+  static const char kExpandShader[] = R"(
+struct Region {
+  offset : u32,
+  pitch : u32,
+  rows : u32,
+  mode : u32,
+}
+@group(0) @binding(0) var<storage, read> source : array<u32>;
+@group(0) @binding(1) var<storage, read_write> dest : array<u32>;
+@group(0) @binding(2) var<uniform> region : Region;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id : vec3u) {
+  if (id.x >= region.pitch / 4u || id.y >= region.rows) {
+    return;
+  }
+  let row = region.offset + id.y * region.pitch;
+  let source_byte = row + id.x * 2u;
+  let v = (source[source_byte >> 2u] >> ((source_byte & 2u) * 8u)) & 0xFFFFu;
+  var result : u32;
+  if (region.mode == 1u) {
+    // B4G4R4A4: B in bits 12:15, A in 0:3.
+    let r = (v >> 4u) & 15u;
+    let g = (v >> 8u) & 15u;
+    let b = (v >> 12u) & 15u;
+    let a = v & 15u;
+    result = (r * 17u) | ((g * 17u) << 8u) | ((b * 17u) << 16u) | ((a * 17u) << 24u);
+  } else if (region.mode == 2u) {
+    result = bitcast<u32>(f32(v) / 65535.0);
+  } else {
+    let signed_value = f32(i32(v << 16u) >> 16u);
+    result = bitcast<u32>(max(signed_value / 32767.0, -1.0));
+  }
+  dest[(row >> 2u) + id.x] = result;
+}
+)";
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  wgpu::ShaderSourceWGSL source{};
+  source.code = kExpandShader;
+  wgpu::ShaderModuleDescriptor module_descriptor{};
+  module_descriptor.nextInChain = &source;
+  module_descriptor.label = "xe_texture_expand";
+  wgpu::ComputePipelineDescriptor descriptor{};
+  descriptor.label = "xe_texture_expand";
+  descriptor.compute.module = device.CreateShaderModule(&module_descriptor);
+  descriptor.compute.entryPoint = "main";
+  expand_pipeline_ = device.CreateComputePipeline(&descriptor);
+  return expand_pipeline_;
+}
+
 wgpu::ComputePipeline WebGPUTextureCache::GetLoadPipeline(LoadShaderIndex index) {
   if (index >= kLoadShaderCount) {
     return nullptr;
@@ -445,6 +521,16 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     return false;
   }
   const LoadShaderInfo& load_shader_info = GetLoadShaderInfo(load_shader);
+  // A 16-bit element load writes into rows laid out for the widened format, then expands.
+  const bool expand = host_format.expand != Expand::kNone;
+  wgpu::ComputePipeline pipeline_expand;
+  if (expand) {
+    pipeline_expand = GetExpandPipeline();
+    if (!pipeline_expand) {
+      return false;
+    }
+  }
+  const u32 host_bytes_per_block = load_shader_info.bytes_per_host_block * (expand ? 2 : 1);
 
   // 10:11:11 load as 16-bit normalized, converted to float16 in a second pass.
   LoadShaderIndex load_shader_float_convert = kLoadShaderIndexUnknown;
@@ -510,7 +596,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
   }
   // Buffer-to-texture copies need rows aligned to 256 bytes.
   const u32 host_x_pitch_alignment = std::lcm(
-      host_x_blocks_per_thread, std::max(UINT32_C(1), 256 / load_shader_info.bytes_per_host_block));
+      host_x_blocks_per_thread, std::max(UINT32_C(1), 256 / host_bytes_per_block));
 
   u64 host_buffer_size = 0;
   struct HostLayout {
@@ -545,7 +631,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
                             host_x_pitch_alignment);
     level_host_layout.y_pitch_blocks =
         (level_y_extent_texels + (host_block_height - 1)) / host_block_height;
-    level_host_layout.layer_size_bytes = u64(load_shader_info.bytes_per_host_block) *
+    level_host_layout.layer_size_bytes = u64(host_bytes_per_block) *
                                          level_host_layout.x_pitch_blocks *
                                          level_host_layout.y_pitch_blocks * level_z_extent_texels;
     host_buffer_size += level_host_layout.layer_size_bytes * array_size;
@@ -693,7 +779,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     const HostLayout& level_host_layout = is_base ? host_layout_base : host_layout_mips[level];
     load_constants.host_offset = static_cast<u32>(level_host_layout.offset_bytes);
     load_constants.host_pitch =
-        load_shader_info.bytes_per_host_block * level_host_layout.x_pitch_blocks;
+        host_bytes_per_block * level_host_layout.x_pitch_blocks;
     for (u32 layer = 0; layer < array_size; ++layer) {
       Dispatch& dispatch = dispatches.emplace_back();
       dispatch.source = is_base ? source_base_group : source_mips_group;
@@ -764,6 +850,52 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     copy_source = converted;
   }
 
+  // Expand regions: every level and layer, whole rows of the RGBA8 pitch.
+  std::vector<std::pair<wgpu::BindGroup, std::array<u32, 2>>> expand_dispatches;
+  if (expand) {
+    converted = create_scratch();
+    if (!converted) {
+      return false;
+    }
+    for (u32 loop_level = loop_level_first; loop_level <= loop_level_last; ++loop_level) {
+      const bool is_base = loop_level == 0;
+      const u32 level = (level_packed == 0) ? 0 : loop_level;
+      const HostLayout& level_host_layout = is_base ? host_layout_base : host_layout_mips[level];
+      const u32 pitch_bytes = host_bytes_per_block * level_host_layout.x_pitch_blocks;
+      const u32 rows = static_cast<u32>(level_host_layout.layer_size_bytes / pitch_bytes);
+      for (u32 layer = 0; layer < array_size; ++layer) {
+        const u32 region[4] = {
+            static_cast<u32>(level_host_layout.offset_bytes +
+                             level_host_layout.layer_size_bytes * layer),
+            pitch_bytes, rows, static_cast<u32>(host_format.expand)};
+        wgpu::Buffer uniform_buffer;
+        u32 uniform_offset;
+        if (!command_processor_.AllocateTransientUniform(region, sizeof(region), uniform_buffer,
+                                                         uniform_offset)) {
+          return false;
+        }
+        wgpu::BindGroupEntry entries[3] = {};
+        entries[0].binding = 0;
+        entries[0].buffer = scratch;
+        entries[0].size = host_buffer_size;
+        entries[1].binding = 1;
+        entries[1].buffer = converted;
+        entries[1].size = host_buffer_size;
+        entries[2].binding = 2;
+        entries[2].buffer = uniform_buffer;
+        entries[2].offset = uniform_offset;
+        entries[2].size = sizeof(region);
+        wgpu::BindGroupDescriptor descriptor{};
+        descriptor.layout = pipeline_expand.GetBindGroupLayout(0);
+        descriptor.entryCount = 3;
+        descriptor.entries = entries;
+        expand_dispatches.push_back(
+            {device.CreateBindGroup(&descriptor), {(pitch_bytes / 4 + 63) / 64, rows}});
+      }
+    }
+    copy_source = converted;
+  }
+
   const wgpu::CommandEncoder& encoder = command_processor_.GetCommandEncoder();
   {
     wgpu::ComputePassEncoder pass = encoder.BeginComputePass();
@@ -774,6 +906,13 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
       pass.SetBindGroup(kLoadConstantsGroup, dispatch.constants);
       pass.DispatchWorkgroups(dispatch.group_count_x, dispatch.group_count_y,
                               dispatch.group_count_z);
+    }
+    if (pipeline_expand) {
+      pass.SetPipeline(pipeline_expand);
+      for (const auto& [group, counts] : expand_dispatches) {
+        pass.SetBindGroup(0, group);
+        pass.DispatchWorkgroups(counts[0], counts[1], 1);
+      }
     }
     if (pipeline_float_convert) {
       pass.SetPipeline(pipeline_float_convert);
@@ -802,7 +941,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
         level_offset_host_blocks_x *= block_width;
         level_offset_host_blocks_y *= block_height;
       }
-      offset += u64(load_shader_info.bytes_per_host_block) *
+      offset += u64(host_bytes_per_block) *
                 (level_offset_host_blocks_x +
                  u64(level_host_layout.x_pitch_blocks) *
                      (level_offset_host_blocks_y +
@@ -811,7 +950,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     wgpu::TexelCopyBufferInfo source{};
     source.buffer = copy_source;
     source.layout.offset = offset;
-    source.layout.bytesPerRow = load_shader_info.bytes_per_host_block *
+    source.layout.bytesPerRow = host_bytes_per_block *
                                 level_host_layout.x_pitch_blocks;
     source.layout.rowsPerImage = level_host_layout.y_pitch_blocks;
     wgpu::TexelCopyTextureInfo destination{};

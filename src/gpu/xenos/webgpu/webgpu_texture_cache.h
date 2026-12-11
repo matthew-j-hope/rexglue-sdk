@@ -37,8 +37,9 @@ class WebGPUSharedMemory;
  * - no packed 16-bit, 4:2:2 or 16-bit normalized formats: they load as RGBA8 or 16-bit floats;
  * - no border colors: border clamping becomes clamping to the edge;
  * - buffer-to-texture copies need rows aligned to 256 bytes, so the host pitch is padded.
- * 3D textures fetched as 2D, the scaled resolve and 1_5_5_5, 6_5_5, DXT3A as 1_1_1_1 are not
- * supported yet; they read as the placeholder.
+ * 3D textures fetched as 2D, the scaled resolve and 1_5_5_5, 6_5_5 are not supported yet;
+ * they read as the placeholder. DXT3A as 1_1_1_1 loads as 4:4:4:4 and is expanded to RGBA8;
+ * 16-bit fixed-point textures load raw and are expanded to float32 (with float32-filterable).
  */
 class WebGPUTextureCache final : public TextureCache {
  public:
@@ -94,11 +95,21 @@ class WebGPUTextureCache final : public TextureCache {
                                              bool load_mips) override;
 
  private:
+  /** A second pass widening each 16-bit element of the loaded data to 32 bits. */
+  enum class Expand : u8 {
+    kNone,
+    /** B4G4R4A4 (the DXT3A as 1_1_1_1 load) to RGBA8. */
+    kARGB4,
+    /** 16-bit unorm to float32: float16 would lose the low bits (Kinect depth). */
+    kUNorm16,
+    kSNorm16,
+  };
   struct HostFormat {
     LoadShaderIndex load_shader = kLoadShaderIndexUnknown;
     wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
     /** True when kept compressed with the guest block size. */
     bool block_compressed = false;
+    Expand expand = Expand::kNone;
   };
   struct HostFormatPair {
     HostFormat format_unsigned;
@@ -126,6 +137,8 @@ class WebGPUTextureCache final : public TextureCache {
   };
   static std::array<LoadShaderCode, kLoadShaderCount> GetLoadShaderCode();
 
+  /** Widens rows of 16-bit elements to 32 bits (see Expand). */
+  wgpu::ComputePipeline GetExpandPipeline();
   void InitializeHostFormats();
   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
   /** Null if the shader is unavailable or rejected. */
@@ -144,6 +157,7 @@ class WebGPUTextureCache final : public TextureCache {
   HostFormatPair host_format_dxt5a_unaligned_;
 
   std::array<wgpu::ComputePipeline, kLoadShaderCount> load_pipelines_{};
+  wgpu::ComputePipeline expand_pipeline_;
   std::array<bool, kLoadShaderCount> load_pipeline_failed_{};
 
   std::unordered_map<u32, wgpu::Sampler> samplers_;

@@ -99,6 +99,11 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   /** Opens a render pass for the render targets of the last update, unless it is open. */
   bool EnsureRenderPass();
   bool EnsureMemExportBuffer();
+  /**
+   * Copies memexport destinations from the shared memory buffer back to guest memory, waiting
+   * for the GPU (the title reads some results, such as Kinect depth, on the CPU).
+   */
+  void ReadbackMemExport(const std::vector<draw_state::MemExportRange>& ranges);
   /** Runs the memexport of a vertex shader as a compute shader, one invocation per vertex. */
   void IssueVertexMemExport(const WebGPUShader& vertex_shader,
                             WebGPUShader::WebGPUTranslation& compute_translation,
@@ -217,6 +222,7 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 draws_memexport_pixel_skipped_ = 0;
   u64 draws_memexport_vertex_ = 0;
   u64 draws_memexport_pixel_ = 0;
+  u64 memexport_readbacks_ = 0;
   wgpu::ShaderModule swap_shader_;
   wgpu::RenderPipeline swap_pipeline_;
   wgpu::TextureFormat swap_pipeline_format_ = wgpu::TextureFormat::Undefined;
