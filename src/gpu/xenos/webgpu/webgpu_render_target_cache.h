@@ -114,7 +114,8 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   }
 
  protected:
-  bool IsGammaFormatHostStorageSeparate() const override { return false; }
+  // With linear storage (RGBA16Unorm), 8_8_8_8_GAMMA needs its own host targets.
+  bool IsGammaFormatHostStorageSeparate() const override { return gamma_as_unorm16_; }
   u32 GetMaxRenderTargetWidth() const override;
   u32 GetMaxRenderTargetHeight() const override;
   std::unique_ptr<RenderTarget> CreateRenderTarget(RenderTargetKey key) override;
@@ -158,6 +159,15 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
    * float16, which neither clamps to -32...32 nor turns NaN into 0 as the guest does.
    */
   bool snorm16_supported_ = false;
+  // 8_8_8_8_GAMMA stored as linear in RGBA16Unorm (blending in linear space, as on the guest),
+  // converted to and from PWL gamma at the EDRAM. Otherwise RGBA8 holding gamma, encoded by the
+  // pixel shader, which blends in gamma space.
+  bool gamma_as_unorm16_ = false;
+
+ public:
+  bool IsGammaRenderTargetAsUnorm16() const { return gamma_as_unorm16_; }
+
+ private:
   wgpu::ShaderModule clear_shader_;
   wgpu::PipelineLayout clear_pipeline_layout_;
   std::map<std::pair<u32, u32>, wgpu::RenderPipeline> clear_pipelines_;

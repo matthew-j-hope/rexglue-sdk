@@ -426,7 +426,7 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
       .host_render_targets = true,
       .draw_resolution_scale_x = 1,
       .draw_resolution_scale_y = 1,
-      .gamma_render_target_as_unorm16 = false,
+      .gamma_render_target_as_unorm16 = render_target_cache_->IsGammaRenderTargetAsUnorm16(),
       .fixed_rg16_truncated_to_minus_1_to_1 = false,
       .fixed_rgba16_truncated_to_minus_1_to_1 = false,
       .texture_cache = texture_cache_.get(),
@@ -458,6 +458,13 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   if (!render_targets_updated) {
     REXGPU_WARN("WebGPU: failed to update the render targets");
     return false;
+  }
+  if (!render_target_cache_->GetLastUpdateRenderPassKey().depth_and_color_used) {
+    ++draws_no_target_;
+    if (memexport_used_pixel) {
+      ++draws_no_target_memexport_;
+    }
+    return true;
   }
   const WebGPUPipelineCache::TextureLayout* vertex_textures = nullptr;
   const WebGPUPipelineCache::TextureLayout* pixel_textures = nullptr;
@@ -1036,7 +1043,12 @@ bool WebGPUCommandProcessor::GetFrontBuffer(FrontBuffer& front_buffer_out) {
   u32 host_swizzle;
   front_buffer_out.view = texture_cache_->RequestSwapTexture(
       front_buffer_out.width, front_buffer_out.height, front_buffer_out.format, host_swizzle);
-  front_buffer_out.constants = {host_swizzle, 0, 0, 0};
+  // The guest sets up the 256 entry gamma table for 8_8_8_8 output and the PWL ramp for
+  // 2_10_10_10, as the Vulkan backend assumes.
+  const bool use_pwl =
+      front_buffer_out.format == xenos::TextureFormat::k_2_10_10_10 ||
+      front_buffer_out.format == xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16;
+  front_buffer_out.constants = {host_swizzle, u32(use_pwl), 0, 0};
   return front_buffer_out.view != nullptr;
 }
 
@@ -1044,14 +1056,35 @@ wgpu::RenderPipeline WebGPUCommandProcessor::GetSwapPipeline(wgpu::TextureFormat
   if (swap_pipeline_ && swap_pipeline_format_ == format) {
     return swap_pipeline_;
   }
-  // Reads the front buffer from the shared memory: untiles, swaps bytes and swizzles.
-  // Copies the front buffer texture, applying the swizzle that WebGPU views cannot.
+  // Copies the front buffer texture, applying the swizzle that WebGPU views cannot and the
+  // guest's gamma ramp: the 256 entry table (DC_LUT_30_COLOR, 10 bits per channel, blue in the
+  // low bits) or the PWL ramp (DC_LUT_PWL_DATA, 128 base and delta pairs per channel).
   static const char kSwapShader[] = R"(
 @group(0) @binding(0) var source : texture_2d_array<f32>;
 struct Constants {
   swizzle : u32,
+  use_pwl : u32,
 }
 @group(0) @binding(1) var<uniform> constants : Constants;
+// 256 table entries, then 128 * 3 PWL entries.
+@group(0) @binding(2) var<uniform> ramp : array<vec4u, 160>;
+
+fn ramp_entry(index : u32) -> u32 {
+  return ramp[index >> 2u][index & 3u];
+}
+
+fn apply_table(value : f32, channel : u32) -> f32 {
+  let entry = ramp_entry(u32(saturate(value) * 255.0 + 0.5));
+  // Red is in bits 20:29, green in 10:19, blue in 0:9.
+  return f32(extractBits(entry, 20u - 10u * channel, 10u)) / 1023.0;
+}
+
+fn apply_pwl(value : f32, channel : u32) -> f32 {
+  let value_10b = u32(saturate(value) * 1023.0 + 0.5);
+  let entry = ramp_entry(256u + (value_10b >> 3u) * 3u + channel);
+  let result = f32(entry & 0xFFFFu) + f32((value_10b & 7u) * (entry >> 16u)) * 0.125;
+  return saturate(result * (1.0 / 65472.0));
+}
 
 @vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
   let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
@@ -1070,7 +1103,11 @@ struct Constants {
       result[i] = select(0.0, 1.0, component == 5u);
     }
   }
-  return result;
+  for (var i = 0u; i < 3u; i++) {
+    result[i] = select(apply_table(result[i], i), apply_pwl(result[i], i),
+                       constants.use_pwl != 0u);
+  }
+  return vec4f(result.rgb, 1.0);
 }
 )";
   const wgpu::Device& device = provider_->GetDevice();
@@ -1104,22 +1141,35 @@ bool WebGPUCommandProcessor::DrawFrontBuffer(const FrontBuffer& front_buffer,
   wgpu::RenderPipeline pipeline = GetSwapPipeline(output.GetFormat());
   wgpu::Buffer constants_buffer;
   u32 constants_offset;
+  // The gamma ramp registers, as written by the guest.
+  std::array<u32, 256 + 128 * 3> ramp;
+  static_assert(sizeof(xenos::reg::DC_LUT_30_COLOR) * 256 + sizeof(xenos::reg::DC_LUT_PWL_DATA) * 128 * 3 ==
+                sizeof(ramp));
+  std::memcpy(ramp.data(), GetGammaRamp256EntryTable(), sizeof(u32) * 256);
+  std::memcpy(ramp.data() + 256, GetGammaRampPWLRGB(), sizeof(u32) * 128 * 3);
+  wgpu::Buffer ramp_buffer;
+  u32 ramp_offset;
   if (!pipeline ||
       !AllocateTransientUniform(front_buffer.constants.data(),
                                 sizeof(front_buffer.constants), constants_buffer,
-                                constants_offset)) {
+                                constants_offset) ||
+      !AllocateTransientUniform(ramp.data(), sizeof(ramp), ramp_buffer, ramp_offset)) {
     return false;
   }
-  wgpu::BindGroupEntry entries[2] = {};
+  wgpu::BindGroupEntry entries[3] = {};
   entries[0].binding = 0;
   entries[0].textureView = front_buffer.view;
   entries[1].binding = 1;
   entries[1].buffer = constants_buffer;
   entries[1].offset = constants_offset;
   entries[1].size = sizeof(front_buffer.constants);
+  entries[2].binding = 2;
+  entries[2].buffer = ramp_buffer;
+  entries[2].offset = ramp_offset;
+  entries[2].size = sizeof(ramp);
   wgpu::BindGroupDescriptor group_descriptor{};
   group_descriptor.layout = pipeline.GetBindGroupLayout(0);
-  group_descriptor.entryCount = 2;
+  group_descriptor.entryCount = 3;
   group_descriptor.entries = entries;
   wgpu::BindGroup group = provider_->GetDevice().CreateBindGroup(&group_descriptor);
   wgpu::RenderPassColorAttachment attachment{};
@@ -1155,10 +1205,13 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   ++swap_count_;
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
-        "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} unsupported, {} "
+        "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} without a target ({} with pixel memexport), "
+        "{} unsupported, {} "
         "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back; {} pipelines; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
-        draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_unsupported_,
+        draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_no_target_,
+        draws_no_target_memexport_,
+        draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
         draws_memexport_pixel_, memexport_readbacks_,
         pipeline_cache_->GetPipelineCount(),

@@ -106,6 +106,11 @@ bool WebGPURenderTargetCache::Initialize() {
               snorm16_supported_ ? "snorm" : "float16 (no texture-formats-tier1)");
   depth_float32_supported_ = command_processor_.GetProvider().GetDevice().HasFeature(
       wgpu::FeatureName::Depth32FloatStencil8);
+  // RGBA16Unorm is renderable and blendable with texture-formats-tier1.
+  gamma_as_unorm16_ =
+      snorm16_supported_ && GetXenosSettings().gamma_render_target_as_unorm16.Get();
+  REXGPU_INFO("WebGPU: gamma render targets as {}",
+              gamma_as_unorm16_ ? "linear RGBA16Unorm" : "gamma RGBA8Unorm");
   InitializeCommon();
 
   // A triangle covering the target; the scissor limits it to the rectangle. Color comes from the
@@ -189,9 +194,11 @@ wgpu::TextureFormat WebGPURenderTargetCache::GetColorFormat(
     xenos::ColorRenderTargetFormat format) const {
   switch (format) {
     case xenos::ColorRenderTargetFormat::k_8_8_8_8:
-    case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
-      // Gamma is converted by the pixel shader.
       return wgpu::TextureFormat::RGBA8Unorm;
+    case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+      // Linear in RGBA16Unorm, or gamma converted by the pixel shader in RGBA8Unorm.
+      return gamma_as_unorm16_ ? wgpu::TextureFormat::RGBA16Unorm
+                               : wgpu::TextureFormat::RGBA8Unorm;
     case xenos::ColorRenderTargetFormat::k_2_10_10_10:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
       return wgpu::TextureFormat::RGB10A2Unorm;
@@ -503,6 +510,10 @@ void WebGPURenderTargetCache::ClearRectangle(WebGPURenderTarget& render_target,
       case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
         for (u32 j = 0; j < 4; ++j) {
           components[j] = f64((guest_clear_value >> (j * 8)) & 0xFF) / 255.0;
+          if (j < 3 && gamma_as_unorm16_ &&
+              key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
+            components[j] = xenos::PWLGammaToLinear(f32(components[j]));
+          }
         }
         break;
       case xenos::ColorRenderTargetFormat::k_2_10_10_10:
@@ -652,8 +663,13 @@ wgpu::ComputePipeline WebGPURenderTargetCache::GetDumpPipeline(const RenderTarge
     load = std::format("  let color = textureLoad(source, coords, {});\n", sample_argument);
     switch (key.GetColorFormat()) {
       case xenos::ColorRenderTargetFormat::k_8_8_8_8:
-      case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
         pack = "  let packed = pack4x8unorm(color);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+        // EDRAM holds gamma; linear storage is converted.
+        pack = gamma_as_unorm16_
+                   ? "  let packed = pack4x8unorm(vec4f(linear_to_pwl(color.rgb), color.a));\n"
+                   : "  let packed = pack4x8unorm(color);\n";
         break;
       case xenos::ColorRenderTargetFormat::k_2_10_10_10:
       case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
@@ -733,6 +749,33 @@ fn to_7e3(value : f32) -> u32 {
   let denormal = (0x800000u | (bits & 0x7FFFFFu)) >> min(125u - (bits >> 23u), 24u);
   let biased = select(bits - (124u << 23u), denormal, bits < 0x3E800000u);
   return ((biased + 0x7FFFu + ((biased >> 16u) & 1u)) >> 16u) & 0x3FFu;
+}
+
+// Xenos piecewise linear gamma, as xenos::PWLGammaToLinear and xenos::LinearToPWLGamma.
+fn pwl_to_linear(g_in : vec3f) -> vec3f {
+  let g = saturate(g_in);
+  let piece_1 = g >= vec3f(64.0 / 255.0);
+  let piece_2 = g >= vec3f(96.0 / 255.0);
+  let piece_3 = g >= vec3f(192.0 / 255.0);
+  let scale = select(select(vec3f(1.0 / 1024.0), vec3f(2.0 / 1024.0), piece_1),
+                     select(vec3f(4.0 / 1024.0), vec3f(8.0 / 1024.0), piece_3), piece_2);
+  let offset = select(select(vec3f(0.0), vec3f(-64.0), piece_1),
+                      select(vec3f(-256.0), vec3f(-1024.0), piece_3), piece_2);
+  var l = g * (255.0 * 1024.0) * scale + offset;
+  l = l + trunc(l * scale);
+  return l * (1.0 / 1023.0);
+}
+
+fn linear_to_pwl(l_in : vec3f) -> vec3f {
+  let l = saturate(l_in);
+  let piece_1 = l >= vec3f(64.0 / 1023.0);
+  let piece_2 = l >= vec3f(128.0 / 1023.0);
+  let piece_3 = l >= vec3f(512.0 / 1023.0);
+  let scale = select(select(vec3f(1023.0), vec3f(1023.0 / 2.0), piece_1),
+                     select(vec3f(1023.0 / 4.0), vec3f(1023.0 / 8.0), piece_3), piece_2);
+  let offset = select(select(vec3f(0.0), vec3f(32.0 / 255.0), piece_1),
+                      select(vec3f(64.0 / 255.0), vec3f(128.0 / 255.0), piece_3), piece_2);
+  return trunc(l * scale) * (1.0 / 255.0) + offset;
 }
 
 @compute @workgroup_size($GROUP_X$, $GROUP_Y$)
@@ -1067,9 +1110,14 @@ wgpu::ShaderModule WebGPURenderTargetCache::CreateTransferShader(const RenderTar
   } else {
     switch (key.GetColorFormat()) {
       case xenos::ColorRenderTargetFormat::k_8_8_8_8:
-      case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
-        // Gamma targets hold gamma, as the dump writes it.
         unpack = "  return unpack4x8unorm(p0);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+        // EDRAM holds gamma; linear storage is converted.
+        unpack = gamma_as_unorm16_
+                     ? "  let color = unpack4x8unorm(p0);\n"
+                       "  return vec4f(pwl_to_linear(color.rgb), color.a);\n"
+                     : "  return unpack4x8unorm(p0);\n";
         break;
       case xenos::ColorRenderTargetFormat::k_2_10_10_10:
       case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
@@ -1145,6 +1193,33 @@ struct VertexOutput {{
               @builtin(instance_index) instance : u32) -> VertexOutput {{
   let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
   return VertexOutput(vec4f(uv * 2.0 - 1.0, 0.0, 1.0), instance);
+}}
+
+// Xenos piecewise linear gamma, as xenos::PWLGammaToLinear and xenos::LinearToPWLGamma.
+fn pwl_to_linear(g_in : vec3f) -> vec3f {{
+  let g = saturate(g_in);
+  let piece_1 = g >= vec3f(64.0 / 255.0);
+  let piece_2 = g >= vec3f(96.0 / 255.0);
+  let piece_3 = g >= vec3f(192.0 / 255.0);
+  let scale = select(select(vec3f(1.0 / 1024.0), vec3f(2.0 / 1024.0), piece_1),
+                     select(vec3f(4.0 / 1024.0), vec3f(8.0 / 1024.0), piece_3), piece_2);
+  let offset = select(select(vec3f(0.0), vec3f(-64.0), piece_1),
+                      select(vec3f(-256.0), vec3f(-1024.0), piece_3), piece_2);
+  var l = g * (255.0 * 1024.0) * scale + offset;
+  l = l + trunc(l * scale);
+  return l * (1.0 / 1023.0);
+}}
+
+fn linear_to_pwl(l_in : vec3f) -> vec3f {{
+  let l = saturate(l_in);
+  let piece_1 = l >= vec3f(64.0 / 1023.0);
+  let piece_2 = l >= vec3f(128.0 / 1023.0);
+  let piece_3 = l >= vec3f(512.0 / 1023.0);
+  let scale = select(select(vec3f(1023.0), vec3f(1023.0 / 2.0), piece_1),
+                     select(vec3f(1023.0 / 4.0), vec3f(1023.0 / 8.0), piece_3), piece_2);
+  let offset = select(select(vec3f(0.0), vec3f(32.0 / 255.0), piece_1),
+                      select(vec3f(64.0 / 255.0), vec3f(128.0 / 255.0), piece_3), piece_2);
+  return trunc(l * scale) * (1.0 / 255.0) + offset;
 }}
 
 fn from_7e3(value : u32) -> f32 {{

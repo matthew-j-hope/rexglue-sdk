@@ -139,7 +139,7 @@ class WebGPUCommandProcessor final : public CommandProcessor {
     u32 width;
     u32 height;
     xenos::TextureFormat format;
-    /** For the swap shader: host swizzle, padding. */
+    /** For the swap shader: host swizzle, 1 for the PWL gamma ramp (else the 256 entry table), padding. */
     std::array<u32, 4> constants;
   };
   /** @return False when the fetch constant is not a loadable 2D texture. */
@@ -217,6 +217,10 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 swap_count_ = 0;
   u64 draws_ready_ = 0;
   u64 draws_pipeline_failed_ = 0;
+  // Draws dropped because no colour or depth target is bound (nothing to draw to).
+  u64 draws_no_target_ = 0;
+  // Of those, draws whose pixel shader writes memory (memexport), which are lost.
+  u64 draws_no_target_memexport_ = 0;
   u64 draws_shader_failed_ = 0;
   u64 draws_unsupported_ = 0;
   u64 draws_memexport_skipped_ = 0;
