@@ -1143,13 +1143,14 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
         "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} unsupported, {} "
-        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back; {} pipelines; {} clears, {} skipped; {} resolve copies, {} skipped; "
+        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back; {} pipelines; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
         draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
         draws_memexport_pixel_, memexport_readbacks_,
         pipeline_cache_->GetPipelineCount(),
         render_target_cache_->GetClearCount(), render_target_cache_->GetClearSkippedCount(),
+        render_target_cache_->GetTransferCount(), render_target_cache_->GetTransferSkippedCount(),
         render_target_cache_->GetResolveCopyCount(),
         render_target_cache_->GetResolveCopySkippedCount(), texture_cache_->GetLoadCount(),
         texture_cache_->GetLoadFailedCount(),

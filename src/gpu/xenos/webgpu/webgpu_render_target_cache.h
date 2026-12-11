@@ -102,6 +102,9 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   /** Clears requested by resolves, and those skipped (formats without blending, partially). */
   u64 GetClearCount() const { return clear_count_; }
   u64 GetClearSkippedCount() const { return clear_skipped_count_; }
+  /** Ownership transfers between render targets aliasing EDRAM, and those skipped (depth). */
+  u64 GetTransferCount() const { return transfer_count_; }
+  u64 GetTransferSkippedCount() const { return transfer_skipped_count_; }
 
   wgpu::TextureFormat GetColorFormat(xenos::ColorRenderTargetFormat format) const;
   wgpu::TextureFormat GetDepthFormat(xenos::DepthRenderTargetFormat format) const;
@@ -123,6 +126,22 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   void ResolveClear(const draw_state::ResolveRequest& resolve_info);
   /** Writes the render targets covering an EDRAM range into the EDRAM buffer. */
   bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
+  /** Writes the given rectangles of render targets into the EDRAM buffer. */
+  bool DumpRectangles(const ResolveCopyDumpRectangle* rectangles, size_t rectangle_count,
+                      u32 dump_base, u32 dump_row_length_used, u32 dump_pitch);
+  /**
+   * Copies the EDRAM contents of the transfer sources into a render target taking ownership of
+   * their range, through the EDRAM buffer: the sources are dumped as the guest layout, then a
+   * draw unpacks it in the destination's format, as aliasing EDRAM behaves on the guest. WebGPU
+   * shaders cannot write stencil, so depth destinations take one draw for depth (stencil set to
+   * 0) and one per stencil bit (that bit's write mask, discarding where the bit is 0).
+   */
+  void PerformTransfers(WebGPURenderTarget& dest, const std::vector<Transfer>& transfers,
+                        const Transfer::Rectangle* cutout = nullptr);
+  wgpu::RenderPipeline GetTransferLoadPipeline(const RenderTargetKey& key);
+  /** Index 0 writes depth and zero stencil, 1 + i sets stencil bit i. */
+  const std::array<wgpu::RenderPipeline, 9>* GetTransferDepthPipelines(const RenderTargetKey& key);
+  wgpu::ShaderModule CreateTransferShader(const RenderTargetKey& key, const std::string& label);
   wgpu::ComputePipeline GetDumpPipeline(const RenderTargetKey& key);
   wgpu::ComputePipeline GetResolveCopyPipeline(draw_state::ResolveCopyShaderIndex index);
   /** Clears a rectangle of a render target with a draw; the value comes from fixed state. */
@@ -151,6 +170,14 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   std::array<bool, size_t(draw_state::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipeline_failed_{};
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
+  /** Keyed on the resource format and sample count. */
+  wgpu::BindGroupLayout transfer_bind_group_layout_;
+  wgpu::PipelineLayout transfer_pipeline_layout_;
+  std::map<u32, wgpu::RenderPipeline> transfer_load_pipelines_;
+  /** Keyed on the depth format and sample count; empty when creation failed. */
+  std::map<u32, std::array<wgpu::RenderPipeline, 9>> transfer_depth_pipelines_;
+  u64 transfer_count_ = 0;
+  u64 transfer_skipped_count_ = 0;
   u64 resolve_copy_count_ = 0;
   u64 resolve_copy_skipped_count_ = 0;
   u64 clear_count_ = 0;

@@ -11,6 +11,7 @@
 #include "gpu/xenos/webgpu/webgpu_render_target_cache.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
 
 #include <rex/logging/log_category.h>
@@ -135,6 +136,23 @@ bool WebGPURenderTargetCache::Initialize() {
   edram_descriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc |
                            wgpu::BufferUsage::CopyDst;
   edram_buffer_ = device.CreateBuffer(&edram_descriptor);
+
+  // Shared by all transfer pipelines (automatic layouts differ between pipelines).
+  wgpu::BindGroupLayoutEntry transfer_entries[2] = {};
+  transfer_entries[0].binding = 0;
+  transfer_entries[0].visibility = wgpu::ShaderStage::Fragment;
+  transfer_entries[0].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+  transfer_entries[1].binding = 1;
+  transfer_entries[1].visibility = wgpu::ShaderStage::Fragment;
+  transfer_entries[1].buffer.type = wgpu::BufferBindingType::Uniform;
+  wgpu::BindGroupLayoutDescriptor transfer_group_descriptor{};
+  transfer_group_descriptor.entryCount = 2;
+  transfer_group_descriptor.entries = transfer_entries;
+  transfer_bind_group_layout_ = device.CreateBindGroupLayout(&transfer_group_descriptor);
+  wgpu::PipelineLayoutDescriptor transfer_layout_descriptor{};
+  transfer_layout_descriptor.bindGroupLayoutCount = 1;
+  transfer_layout_descriptor.bindGroupLayouts = &transfer_bind_group_layout_;
+  transfer_pipeline_layout_ = device.CreatePipelineLayout(&transfer_layout_descriptor);
   return clear_shader_ && clear_pipeline_layout_ && edram_buffer_;
 }
 
@@ -154,6 +172,10 @@ void WebGPURenderTargetCache::Shutdown() {
   if (edram_buffer_) {
     edram_buffer_.Destroy();
     edram_buffer_ = nullptr;
+    transfer_load_pipelines_.clear();
+    transfer_depth_pipelines_.clear();
+    transfer_pipeline_layout_ = nullptr;
+    transfer_bind_group_layout_ = nullptr;
   }
   clear_pipelines_.clear();
   clear_pipeline_layout_ = nullptr;
@@ -246,6 +268,12 @@ bool WebGPURenderTargetCache::Update(bool is_rasterization_done,
     return false;
   }
   RenderTarget* const* render_targets = GetLastUpdateAccumulatedRenderTargets();
+  const std::vector<Transfer>* transfers = GetLastUpdateTransfers();
+  for (u32 i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (render_targets[i] && !transfers[i].empty()) {
+      PerformTransfers(*static_cast<WebGPURenderTarget*>(render_targets[i]), transfers[i]);
+    }
+  }
   RenderPassKey key;
   key.sample_count =
       GetSampleCount(GetRegisterFile().Get<xenos::reg::RB_SURFACE_INFO>().msaa_samples);
@@ -373,8 +401,8 @@ void WebGPURenderTargetCache::ResolveClear(const draw_state::ResolveRequest& res
   }
   Transfer::Rectangle rectangle;
   RenderTarget* render_targets[2];
-  // False means an empty region or an error, both ignored as on Vulkan. Ownership transfers are
-  // not done yet, and a clear makes them unnecessary within the rectangle anyway.
+  // False means an empty region or an error, both ignored as on Vulkan. The clear makes transfers
+  // unnecessary within the rectangle, so it is cut out of them.
   if (!PrepareHostRenderTargetsResolveClear(resolve_info, rectangle, render_targets[0],
                                             clear_transfers_[0], render_targets[1],
                                             clear_transfers_[1])) {
@@ -386,6 +414,8 @@ void WebGPURenderTargetCache::ResolveClear(const draw_state::ResolveRequest& res
   };
   for (u32 i = 0; i < 2; ++i) {
     if (render_targets[i]) {
+      PerformTransfers(*static_cast<WebGPURenderTarget*>(render_targets[i]), clear_transfers_[i],
+                       &rectangle);
       ClearRectangle(*static_cast<WebGPURenderTarget*>(render_targets[i]), rectangle, values[i]);
     }
   }
@@ -789,10 +819,18 @@ bool WebGPURenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
   if (dump_rectangles_.empty()) {
     return true;
   }
+  return DumpRectangles(dump_rectangles_.data(), dump_rectangles_.size(), dump_base,
+                        dump_row_length_used, dump_pitch);
+}
+
+bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rectangles,
+                                             size_t rectangle_count, u32 dump_base,
+                                             u32 dump_row_length_used, u32 dump_pitch) {
   const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
   wgpu::ComputePassEncoder pass;
   bool all_dumped = true;
-  for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
+  for (size_t rectangle_index = 0; rectangle_index < rectangle_count; ++rectangle_index) {
+    const ResolveCopyDumpRectangle& rectangle = rectangles[rectangle_index];
     auto& render_target = *static_cast<WebGPURenderTarget*>(rectangle.render_target);
     const RenderTargetKey key = render_target.GetKey();
     wgpu::ComputePipeline pipeline = GetDumpPipeline(key);
@@ -872,6 +910,418 @@ bool WebGPURenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
     pass.End();
   }
   return all_dumped;
+}
+
+void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
+                                               const std::vector<Transfer>& transfers,
+                                               const Transfer::Rectangle* cutout) {
+  if (transfers.empty()) {
+    return;
+  }
+  const RenderTargetKey dest_key = dest.GetKey();
+  wgpu::RenderPipeline load_pipeline;
+  const std::array<wgpu::RenderPipeline, 9>* depth_pipelines = nullptr;
+  if (dest_key.is_depth) {
+    depth_pipelines = GetTransferDepthPipelines(dest_key);
+    if (depth_pipelines) {
+      load_pipeline = (*depth_pipelines)[0];
+    }
+  } else {
+    load_pipeline = GetTransferLoadPipeline(dest_key);
+  }
+  if (!load_pipeline) {
+    transfer_skipped_count_ += transfers.size();
+    return;
+  }
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  const wgpu::Texture& texture = dest.GetTexture();
+  const u32 width = texture.GetWidth(), height = texture.GetHeight();
+  for (const Transfer& transfer : transfers) {
+    if (!transfer.source) {
+      continue;
+    }
+    // 1. The source's part of the range, in the guest EDRAM layout.
+    const RenderTargetKey source_key = transfer.source->GetKey();
+    const u32 source_pitch = source_key.GetPitchTiles();
+    const u32 length = transfer.end_tiles - transfer.start_tiles;
+    if (!source_pitch || !length) {
+      continue;
+    }
+    const u32 rows = (length + source_pitch - 1) / source_pitch;
+    const ResolveCopyDumpRectangle dump_rectangle(transfer.source, 0, rows, 0,
+                                                  length - (rows - 1) * source_pitch);
+    if (!DumpRectangles(&dump_rectangle, 1, transfer.start_tiles, source_pitch, source_pitch)) {
+      ++transfer_skipped_count_;
+      continue;
+    }
+    // 2. Unpacked into the destination over the rectangles of the range.
+    Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
+    const u32 rectangle_count =
+        transfer.GetRectangles(dest_key.base_tiles, dest_key.GetPitchTiles(),
+                               dest_key.msaa_samples, dest_key.Is64bpp(), rectangles, cutout);
+    if (!rectangle_count) {
+      continue;
+    }
+    const u32 constants[4] = {dest_key.GetPitchTiles(), dest_key.base_tiles, 0, 0};
+    wgpu::Buffer constants_buffer;
+    u32 constants_offset;
+    if (!command_processor_.AllocateTransientUniform(constants, sizeof(constants),
+                                                     constants_buffer, constants_offset)) {
+      ++transfer_skipped_count_;
+      continue;
+    }
+    wgpu::BindGroupEntry entries[2] = {};
+    entries[0].binding = 0;
+    entries[0].buffer = edram_buffer_;
+    entries[1].binding = 1;
+    entries[1].buffer = constants_buffer;
+    entries[1].offset = constants_offset;
+    entries[1].size = sizeof(constants);
+    wgpu::BindGroupDescriptor group_descriptor{};
+    group_descriptor.layout = transfer_bind_group_layout_;
+    group_descriptor.entryCount = 2;
+    group_descriptor.entries = entries;
+    wgpu::BindGroup group = device.CreateBindGroup(&group_descriptor);
+
+    wgpu::RenderPassColorAttachment color_attachment{};
+    wgpu::RenderPassDepthStencilAttachment depth_attachment{};
+    wgpu::RenderPassDescriptor pass_descriptor{};
+    if (dest_key.is_depth) {
+      depth_attachment.view = dest.GetView();
+      depth_attachment.depthLoadOp = wgpu::LoadOp::Load;
+      depth_attachment.depthStoreOp = wgpu::StoreOp::Store;
+      depth_attachment.stencilLoadOp = wgpu::LoadOp::Load;
+      depth_attachment.stencilStoreOp = wgpu::StoreOp::Store;
+      pass_descriptor.depthStencilAttachment = &depth_attachment;
+    } else {
+      color_attachment.view = dest.GetView();
+      color_attachment.depthSlice = wgpu::kDepthSliceUndefined;
+      color_attachment.loadOp = wgpu::LoadOp::Load;
+      color_attachment.storeOp = wgpu::StoreOp::Store;
+      pass_descriptor.colorAttachmentCount = 1;
+      pass_descriptor.colorAttachments = &color_attachment;
+    }
+    wgpu::RenderPassEncoder pass =
+        command_processor_.GetCommandEncoder().BeginRenderPass(&pass_descriptor);
+    pass.SetBindGroup(0, group);
+    pass.SetViewport(0.0f, 0.0f, static_cast<f32>(width), static_cast<f32>(height), 0.0f, 1.0f);
+    for (u32 i = 0; i < rectangle_count; ++i) {
+      const Transfer::Rectangle& rectangle = rectangles[i];
+      const u32 x = std::min(rectangle.x_pixels * GetDrawResolutionScaleX(), width);
+      const u32 y = std::min(rectangle.y_pixels * GetDrawResolutionScaleY(), height);
+      const u32 rectangle_width =
+          std::min(rectangle.width_pixels * GetDrawResolutionScaleX(), width - x);
+      const u32 rectangle_height =
+          std::min(rectangle.height_pixels * GetDrawResolutionScaleY(), height - y);
+      if (!rectangle_width || !rectangle_height) {
+        continue;
+      }
+      pass.SetScissorRect(x, y, rectangle_width, rectangle_height);
+      pass.SetPipeline(load_pipeline);
+      if (depth_pipelines) {
+        pass.SetStencilReference(0);
+        pass.Draw(3);
+        pass.SetStencilReference(0xFF);
+        for (u32 bit = 0; bit < 8; ++bit) {
+          pass.SetPipeline((*depth_pipelines)[1 + bit]);
+          // The instance index carries the bit to the shader.
+          pass.Draw(3, 1, 0, bit);
+        }
+      } else {
+        pass.Draw(3);
+      }
+    }
+    pass.End();
+    ++transfer_count_;
+  }
+}
+
+wgpu::ShaderModule WebGPURenderTargetCache::CreateTransferShader(const RenderTargetKey& key,
+                                                                 const std::string& label) {
+  const bool format_is_64bpp =
+      !key.is_depth && xenos::IsColorRenderTargetFormat64bpp(key.GetColorFormat());
+  const u32 tile_width =
+      (xenos::kEDRAMTileWidthSamples >> u32(format_is_64bpp)) * GetDrawResolutionScaleX();
+  const u32 tile_height = xenos::kEDRAMTileHeightSamples * GetDrawResolutionScaleY();
+
+  std::string unpack;
+  if (key.is_depth) {
+    // The EDRAM holds depth in the upper 24 bits and stencil in the lower 8.
+    if (key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24S8) {
+      unpack = "  return f32(p0 >> 8u) / 16777215.0;\n";
+    } else {
+      // Float24 0...2 is stored as 0...1: exponent bias 111 rather than 112, as the dump.
+      unpack =
+          "  var mantissa = (p0 >> 8u) & 0xFFFFFu;\n"
+          "  var exponent = i32(p0 >> 28u);\n"
+          "  if (exponent == 0) {\n"
+          "    if (mantissa == 0u) {\n"
+          "      return 0.0;\n"
+          "    }\n"
+          "    let shift = countLeadingZeros(mantissa) - 11u;\n"
+          "    mantissa = (mantissa << shift) & 0xFFFFFu;\n"
+          "    exponent = 1 - i32(shift);\n"
+          "  }\n"
+          "  return bitcast<f32>((u32(exponent + 111) << 23u) | (mantissa << 3u));\n";
+    }
+  } else {
+    switch (key.GetColorFormat()) {
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+        // Gamma targets hold gamma, as the dump writes it.
+        unpack = "  return unpack4x8unorm(p0);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+        unpack =
+            "  return vec4f(f32(p0 & 1023u) / 1023.0, f32((p0 >> 10u) & 1023u) / 1023.0,\n"
+            "               f32((p0 >> 20u) & 1023u) / 1023.0, f32(p0 >> 30u) / 3.0);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+        unpack =
+            "  return vec4f(from_7e3(p0 & 1023u), from_7e3((p0 >> 10u) & 1023u),\n"
+            "               from_7e3((p0 >> 20u) & 1023u), f32(p0 >> 30u) / 3.0);\n";
+        break;
+      // Fixed-point 16 bits are stored as the value divided by 32: the snorm reading.
+      case xenos::ColorRenderTargetFormat::k_16_16:
+        unpack = "  return vec4f(unpack2x16snorm(p0), 0.0, 0.0);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
+        unpack = "  return vec4f(unpack2x16float(p0), 0.0, 0.0);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+        unpack = "  return vec4f(unpack2x16snorm(p0), unpack2x16snorm(p1));\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
+        unpack = "  return vec4f(unpack2x16float(p0), unpack2x16float(p1));\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_32_FLOAT:
+        unpack = "  return vec4f(bitcast<f32>(p0), 0.0, 0.0, 0.0);\n";
+        break;
+      case xenos::ColorRenderTargetFormat::k_32_32_FLOAT:
+        unpack = "  return vec4f(bitcast<f32>(p0), bitcast<f32>(p1), 0.0, 0.0);\n";
+        break;
+      default:
+        return nullptr;
+    }
+  }
+
+  // Host pixel and sample to guest sample, the inverse of the dump's sample selection.
+  std::string sample_parameter, sample_coordinates;
+  if (key.msaa_samples >= xenos::MSAASamples::k4X) {
+    sample_parameter = ", @builtin(sample_index) sample_id : u32";
+    sample_coordinates =
+        "  let sample_x = (pixel.x << 1u) | (sample_id & 1u);\n"
+        "  let sample_y = (pixel.y << 1u) | (sample_id >> 1u);\n";
+  } else if (key.msaa_samples == xenos::MSAASamples::k2X) {
+    // Guest 2x runs as host 4x: sample 0 is the top guest sample, 3 the bottom one.
+    sample_parameter = ", @builtin(sample_index) sample_id : u32";
+    sample_coordinates =
+        "  let sample_x = pixel.x;\n"
+        "  let sample_y = (pixel.y << 1u) | select(0u, 1u, sample_id >= 2u);\n";
+  } else {
+    sample_coordinates =
+        "  let sample_x = pixel.x;\n"
+        "  let sample_y = pixel.y;\n";
+  }
+
+  std::string code = std::format(
+      R"(@group(0) @binding(0) var<storage, read> edram : array<u32>;
+struct Constants {{
+  pitch_tiles : u32,
+  base_tiles : u32,
+  unused_0 : u32,
+  unused_1 : u32,
+}}
+@group(0) @binding(1) var<uniform> constants : Constants;
+
+struct VertexOutput {{
+  @builtin(position) position : vec4f,
+  @location(0) @interpolate(flat) bit : u32,
+}}
+
+@vertex fn vs(@builtin(vertex_index) i : u32,
+              @builtin(instance_index) instance : u32) -> VertexOutput {{
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return VertexOutput(vec4f(uv * 2.0 - 1.0, 0.0, 1.0), instance);
+}}
+
+fn from_7e3(value : u32) -> f32 {{
+  let mantissa = f32(value & 0x7Fu);
+  let exponent = value >> 7u;
+  if (exponent == 0u) {{
+    return mantissa * exp2(-9.0);
+  }}
+  return (1.0 + mantissa / 128.0) * exp2(f32(exponent) - 3.0);
+}}
+
+fn load_edram(position : vec4f{12}) -> vec2u {{
+  let pixel = vec2u(position.xy);
+{1}  let tile_x = sample_x / {2}u;
+  let tile_y = sample_y / {3}u;
+  let tile_sample_x = sample_x % {2}u;
+  let edram_tile = constants.base_tiles + tile_y * constants.pitch_tiles + tile_x;
+  var address = {4}u * (edram_tile & {5}u) + {2}u * (sample_y % {3}u) + tile_sample_x;
+{6}{7}}}
+
+fn unpack(p0 : u32, p1 : u32) -> {8} {{
+{9}}}
+
+@fragment fn fs(input : VertexOutput{0}) -> {10} {{
+  let p = load_edram(input.position{11});
+  return unpack(p.x, p.y);
+}}
+
+@fragment fn fs_stencil_bit(input : VertexOutput{0}) {{
+  let p = load_edram(input.position{11});
+  if (((p.x >> input.bit) & 1u) == 0u) {{
+    discard;
+  }}
+}}
+)",
+      sample_parameter, sample_coordinates, tile_width, tile_height, tile_width * tile_height,
+      xenos::kEDRAMTileCount - 1,
+      key.is_depth ? std::format("  // Depth swaps 40 sample columns.\n"
+                                 "  address = select(address - {0}u, address + {0}u, "
+                                 "tile_sample_x < {0}u);\n",
+                                 tile_width / 2)
+                   : std::string(),
+      format_is_64bpp ? "  return vec2u(edram[address * 2u], edram[address * 2u + 1u]);\n"
+                      : "  return vec2u(edram[address], 0u);\n",
+      key.is_depth ? "f32" : "vec4f", unpack,
+      key.is_depth ? "@builtin(frag_depth) f32" : "@location(0) vec4f",
+      sample_parameter.empty() ? "" : ", sample_id",
+      sample_parameter.empty() ? "" : ", sample_id : u32");
+
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  wgpu::ShaderSourceWGSL source{};
+  source.code = code.c_str();
+  wgpu::ShaderModuleDescriptor module_descriptor{};
+  module_descriptor.nextInChain = &source;
+  module_descriptor.label = label.c_str();
+  device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  wgpu::ShaderModule module = device.CreateShaderModule(&module_descriptor);
+  std::string error;
+  command_processor_.GetProvider().GetInstance().WaitAny(
+      device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly,
+                           [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                    wgpu::StringView message) {
+                             if (type != wgpu::ErrorType::NoError) {
+                               error.assign(message.data, message.length);
+                             }
+                           }),
+      UINT64_MAX);
+  if (!error.empty()) {
+    REXGPU_ERROR("WebGPU: transfer shader for {} rejected: {}\n{}", key.GetDebugName(), error,
+                 code);
+    return nullptr;
+  }
+  return module;
+}
+
+namespace {
+// Creates a pipeline in an error scope; null on a validation error.
+wgpu::RenderPipeline CreateCheckedRenderPipeline(const WebGPUProvider& provider,
+                                                 const wgpu::RenderPipelineDescriptor& descriptor,
+                                                 const std::string& what) {
+  const wgpu::Device& device = provider.GetDevice();
+  device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  wgpu::RenderPipeline pipeline = device.CreateRenderPipeline(&descriptor);
+  std::string error;
+  provider.GetInstance().WaitAny(
+      device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly,
+                           [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                    wgpu::StringView message) {
+                             if (type != wgpu::ErrorType::NoError) {
+                               error.assign(message.data, message.length);
+                             }
+                           }),
+      UINT64_MAX);
+  if (!error.empty()) {
+    REXGPU_ERROR("WebGPU: {} pipeline rejected: {}", what, error);
+    return nullptr;
+  }
+  return pipeline;
+}
+}  // namespace
+
+wgpu::RenderPipeline WebGPURenderTargetCache::GetTransferLoadPipeline(const RenderTargetKey& key) {
+  const u32 pipeline_key = u32(key.resource_format) | (u32(key.msaa_samples) << 4);
+  auto it = transfer_load_pipelines_.find(pipeline_key);
+  if (it != transfer_load_pipelines_.end()) {
+    return it->second;
+  }
+  const std::string label = "xe_transfer_" + key.GetDebugName();
+  wgpu::RenderPipeline pipeline;
+  wgpu::ShaderModule module = CreateTransferShader(key, label);
+  if (module) {
+    wgpu::ColorTargetState target{};
+    target.format = GetColorFormat(key.GetColorFormat());
+    wgpu::FragmentState fragment{};
+    fragment.module = module;
+    fragment.entryPoint = "fs";
+    fragment.targetCount = 1;
+    fragment.targets = &target;
+    wgpu::RenderPipelineDescriptor descriptor{};
+    descriptor.label = label.c_str();
+    descriptor.layout = transfer_pipeline_layout_;
+    descriptor.vertex.module = module;
+    descriptor.vertex.entryPoint = "vs";
+    descriptor.multisample.count = GetSampleCount(key.msaa_samples);
+    descriptor.fragment = &fragment;
+    pipeline = CreateCheckedRenderPipeline(command_processor_.GetProvider(), descriptor, label);
+  }
+  transfer_load_pipelines_.emplace(pipeline_key, pipeline);
+  return pipeline;
+}
+
+const std::array<wgpu::RenderPipeline, 9>* WebGPURenderTargetCache::GetTransferDepthPipelines(
+    const RenderTargetKey& key) {
+  const u32 pipeline_key = u32(key.resource_format) | (u32(key.msaa_samples) << 4);
+  auto it = transfer_depth_pipelines_.find(pipeline_key);
+  if (it != transfer_depth_pipelines_.end()) {
+    return it->second[0] ? &it->second : nullptr;
+  }
+  std::array<wgpu::RenderPipeline, 9> pipelines;
+  const std::string label = "xe_transfer_" + key.GetDebugName();
+  wgpu::ShaderModule module = CreateTransferShader(key, label);
+  if (module) {
+    for (u32 i = 0; i < 9; ++i) {
+      wgpu::DepthStencilState depth_stencil{};
+      depth_stencil.format = GetDepthFormat(key.GetDepthFormat());
+      depth_stencil.depthWriteEnabled = i ? wgpu::OptionalBool::False : wgpu::OptionalBool::True;
+      depth_stencil.depthCompare = wgpu::CompareFunction::Always;
+      for (wgpu::StencilFaceState* face :
+           {&depth_stencil.stencilFront, &depth_stencil.stencilBack}) {
+        face->compare = wgpu::CompareFunction::Always;
+        face->failOp = wgpu::StencilOperation::Replace;
+        face->depthFailOp = wgpu::StencilOperation::Replace;
+        face->passOp = wgpu::StencilOperation::Replace;
+      }
+      depth_stencil.stencilReadMask = 0xFF;
+      depth_stencil.stencilWriteMask = i ? (1u << (i - 1)) : 0xFFu;
+      wgpu::FragmentState fragment{};
+      fragment.module = module;
+      fragment.entryPoint = i ? "fs_stencil_bit" : "fs";
+      wgpu::RenderPipelineDescriptor descriptor{};
+      descriptor.label = label.c_str();
+      descriptor.layout = transfer_pipeline_layout_;
+      descriptor.vertex.module = module;
+      descriptor.vertex.entryPoint = "vs";
+      descriptor.multisample.count = GetSampleCount(key.msaa_samples);
+      descriptor.depthStencil = &depth_stencil;
+      descriptor.fragment = &fragment;
+      pipelines[i] =
+          CreateCheckedRenderPipeline(command_processor_.GetProvider(), descriptor, label);
+      if (!pipelines[i]) {
+        pipelines.fill(nullptr);
+        break;
+      }
+    }
+  }
+  auto& stored = transfer_depth_pipelines_.emplace(pipeline_key, pipelines).first->second;
+  return stored[0] ? &stored : nullptr;
 }
 
 }  // namespace rex::gpu::webgpu
