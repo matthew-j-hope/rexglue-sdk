@@ -1539,6 +1539,8 @@ void SPIRVShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   u32 output_location = 0;
 
   {
+    const u32 interpolators_centroid =
+        GetSPIRVShaderModification().vertex.interpolators_centroid;
     u32 interpolators_remaining = GetModificationInterpolatorMask();
     u32 interpolator_index;
     while (rex::bit_scan_forward(interpolators_remaining, &interpolator_index)) {
@@ -1549,6 +1551,9 @@ void SPIRVShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
       input_output_interpolators_[interpolator_index] = interpolator;
       builder_->addDecoration(interpolator, spv::DecorationLocation,
                               static_cast<int>(output_location));
+      if (interpolators_centroid & (UINT32_C(1) << interpolator_index)) {
+        builder_->addDecoration(interpolator, spv::DecorationCentroid);
+      }
       if (!features_.tint_restrictions) {
         builder_->addDecoration(interpolator, spv::DecorationInvariant);
       }

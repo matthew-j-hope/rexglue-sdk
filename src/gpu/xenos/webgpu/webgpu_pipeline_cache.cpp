@@ -122,6 +122,13 @@ SPIRVShaderTranslator::Modification WebGPUPipelineCache::GetCurrentVertexShaderM
               regs.Get<xenos::reg::SQ_PROGRAM_CNTL>().vs_num_reg),
           host_vertex_shader_type));
   modification.vertex.interpolator_mask = interpolator_mask;
+  // WebGPU requires the vertex outputs to have the pixel shader inputs' sampling, so centroid is
+  // chosen the same way as for the pixel shader (GetCurrentPixelShaderModification).
+  modification.vertex.interpolators_centroid =
+      interpolator_mask & ~xenos::GetInterpolatorSamplingPattern(
+                              regs.Get<xenos::reg::RB_SURFACE_INFO>().msaa_samples,
+                              regs.Get<xenos::reg::SQ_CONTEXT_MISC>().sc_sample_cntl,
+                              regs.Get<xenos::reg::SQ_INTERPOLATOR_CNTL>().sampling_pattern);
   modification.vertex.tessellation_mode =
       Shader::IsHostVertexShaderTypeDomain(host_vertex_shader_type)
           ? static_cast<u32>(regs.Get<xenos::reg::VGT_HOS_CNTL>().tess_mode)

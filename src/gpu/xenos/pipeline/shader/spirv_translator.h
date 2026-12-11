@@ -71,6 +71,11 @@ class SPIRVShaderTranslator : public ShaderTranslator {
       Shader::HostVertexShaderType host_vertex_shader_type : Shader::kHostVertexShaderTypeBitCount;
       /** Domain host vertex shader types only. */
       u32 tessellation_mode : 2;
+      /**
+       * Interpolators output with centroid sampling, matching the pixel shader's inputs. Only
+       * for hosts that require the same sampling on both sides (WebGPU); others leave it 0.
+       */
+      u32 interpolators_centroid : xenos::kMaxInterpolators;
     } vertex;
     struct PixelShaderModification {
       u32 interpolator_mask : xenos::kMaxInterpolators;
