@@ -19,6 +19,7 @@
 #include <webgpu/webgpu_cpp.h>
 
 #include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/pipeline/texture/cache.h"
 #include "gpu/xenos/pipeline/render_target/cache.h"
 
 namespace rex::gpu::webgpu {
@@ -93,7 +94,8 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
    *
    * @param written_address_out, written_length_out The range of guest memory written.
    */
-  bool Resolve(WebGPUSharedMemory& shared_memory, u32& written_address_out,
+  bool Resolve(WebGPUSharedMemory& shared_memory, TextureCache& texture_cache,
+               u32& written_address_out,
                u32& written_length_out);
   u64 GetResolveCopyCount() const { return resolve_copy_count_; }
   u64 GetResolveCopySkippedCount() const { return resolve_copy_skipped_count_; }

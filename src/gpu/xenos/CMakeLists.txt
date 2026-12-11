@@ -87,6 +87,7 @@ set(REXGPU_XENOS_WEBGPU_ALL
     webgpu/webgpu_render_target_cache.cpp
     webgpu/webgpu_shader.cpp
     webgpu/webgpu_spirv_util.cpp
+    webgpu/webgpu_texture_cache.cpp
     host/webgpu/webgpu_immediate_drawer.cpp
     host/webgpu/webgpu_presenter.cpp
     host/webgpu/webgpu_provider.cpp

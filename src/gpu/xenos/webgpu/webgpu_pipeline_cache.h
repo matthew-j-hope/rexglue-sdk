@@ -14,6 +14,7 @@
 #include <memory>
 #include <map>
 #include <unordered_map>
+#include <tuple>
 #include <vector>
 
 #include <webgpu/webgpu_cpp.h>
@@ -75,11 +76,36 @@ class WebGPUPipelineCache {
     /** Placeholder textures and a point sampler until there is a texture cache. */
     wgpu::BindGroup placeholder_bind_group;
   };
+  /** Placeholder (opaque white) view for a texture binding without a texture. */
+  const wgpu::TextureView& GetPlaceholderView(xenos::FetchOpDimension dimension) const {
+    switch (dimension) {
+      case xenos::FetchOpDimension::k3DOrStacked:
+        return placeholder_view_3d_;
+      case xenos::FetchOpDimension::kCube:
+        return placeholder_view_cube_;
+      default:
+        return placeholder_view_2d_array_;
+    }
+  }
 
   /** Group 0: the shared memory. */
   const wgpu::BindGroupLayout& GetSharedMemoryLayout() const { return shared_memory_layout_; }
   /** Group 1: the constant buffers, all with dynamic offsets. */
   const wgpu::BindGroupLayout& GetConstantsLayout() const { return constants_layout_; }
+  const wgpu::BindGroupLayout& GetSharedMemoryMemExportLayout() const {
+    return shared_memory_memexport_layout_;
+  }
+  const wgpu::BindGroupLayout& GetSharedMemoryComputeLayout() const {
+    return shared_memory_compute_layout_;
+  }
+  /** Whether the pixel shader writes memexport, to the second shared memory binding. */
+  bool IsPixelMemExport(const WebGPUShader::WebGPUTranslation* pixel_shader) const;
+  /**
+   * The compute pipeline running a vertex shader translated as kMemExportCompute, with the
+   * shared memory writable at binding 0, the constants and the vertex textures.
+   */
+  wgpu::ComputePipeline GetMemExportComputePipeline(WebGPUShader::WebGPUTranslation* vertex_shader,
+                                                    const TextureLayout*& vertex_textures_out);
 
   /**
    * Returns the render pipeline for the current registers and the translated shaders, creating it
@@ -132,7 +158,7 @@ class WebGPUPipelineCache {
 
   const TextureLayout* GetTextureLayout(const WebGPUShader* shader, bool is_pixel);
   wgpu::PipelineLayout GetPipelineLayout(const TextureLayout* vertex_textures,
-                                         const TextureLayout* pixel_textures);
+                                         const TextureLayout* pixel_textures, bool pixel_memexport);
   wgpu::RenderPipeline CreatePipeline(const PipelineKey& key,
                                       WebGPUShader::WebGPUTranslation* vertex_shader,
                                       WebGPUShader::WebGPUTranslation* pixel_shader,
@@ -141,6 +167,8 @@ class WebGPUPipelineCache {
 
   wgpu::BindGroupLayout shared_memory_layout_;
   wgpu::BindGroupLayout constants_layout_;
+  wgpu::BindGroupLayout shared_memory_memexport_layout_;
+  wgpu::BindGroupLayout shared_memory_compute_layout_;
   wgpu::ShaderModule empty_fragment_shader_;
   wgpu::Texture placeholder_texture_2d_array_;
   wgpu::Texture placeholder_texture_3d_;
@@ -151,8 +179,10 @@ class WebGPUPipelineCache {
   wgpu::Sampler placeholder_sampler_;
   /** Key: stage, sampler count, then the dimension of each texture binding. */
   std::map<std::vector<u32>, std::unique_ptr<TextureLayout>> texture_layouts_;
-  std::map<std::pair<const TextureLayout*, const TextureLayout*>, wgpu::PipelineLayout>
+  std::map<std::tuple<const TextureLayout*, const TextureLayout*, bool>, wgpu::PipelineLayout>
       pipeline_layouts_;
+  std::unordered_map<const void*, std::pair<wgpu::ComputePipeline, const TextureLayout*>>
+      compute_pipelines_;
   struct PipelineKeyHasher {
     size_t operator()(const PipelineKey& key) const;
   };

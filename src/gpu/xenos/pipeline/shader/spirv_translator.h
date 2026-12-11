@@ -381,6 +381,13 @@ class SPIRVShaderTranslator : public ShaderTranslator {
      * the position output, and no switch case fallthrough in the main control flow loop.
      */
     bool tint_restrictions = false;
+
+    /**
+     * Fragment shader memexport stores go to a writable copy of the shared memory at binding 1
+     * of the shared memory set, and binding 0 stays read-only. For WebGPU, where the vertex stage
+     * of the same pipeline cannot see a writable storage buffer.
+     */
+    bool fragment_memexport_separate_binding = false;
   };
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
@@ -835,6 +842,11 @@ class SPIRVShaderTranslator : public ShaderTranslator {
    *
    * @param gamma_pre_saturated True when the gamma value is already saturated.
    */
+  /**
+   * isnan of a float scalar or vector. Tint's SPIR-V reader rejects OpIsNan, so with
+   * tint_restrictions the exponent and mantissa bits are compared instead.
+   */
+  spv::Id CreateIsNan(spv::Id value);
   spv::Id PWLGammaToLinear(spv::Id gamma, bool gamma_pre_saturated);
   spv::Id LinearToPWLGamma(spv::Id linear, bool linear_pre_saturated);
 
@@ -1126,6 +1138,8 @@ class SPIRVShaderTranslator : public ShaderTranslator {
   spv::Id uniform_fetch_constants_;
 
   spv::Id buffers_shared_memory_;
+  /** The memexport store target when fragment_memexport_separate_binding is used, or NoResult. */
+  spv::Id buffers_memexport_ = spv::NoResult;
   spv::Id buffer_edram_;
 
   /**

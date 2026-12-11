@@ -54,6 +54,9 @@ bool WebGPUPipelineCache::Initialize() {
   features.full_draw_index_uint32 = true;
   features.clip_distance = clip_distance_supported_;
   features.tint_restrictions = true;
+  // Fragment memexport goes to a second binding; vertex memexport runs as a compute shader.
+  features.fragment_stores_and_atomics = true;
+  features.fragment_memexport_separate_binding = true;
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
       features, /*native_2x_msaa_with_attachments=*/false,
       /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false);
@@ -67,6 +70,7 @@ void WebGPUPipelineCache::Shutdown() {
     pipelines_failed_ = 0;
   }
   pipelines_.clear();
+  compute_pipelines_.clear();
   pipeline_layouts_.clear();
   texture_layouts_.clear();
   placeholder_sampler_ = nullptr;
@@ -79,6 +83,8 @@ void WebGPUPipelineCache::Shutdown() {
   empty_fragment_shader_ = nullptr;
   constants_layout_ = nullptr;
   shared_memory_layout_ = nullptr;
+  shared_memory_compute_layout_ = nullptr;
+  shared_memory_memexport_layout_ = nullptr;
   if (modules_created_ || modules_rejected_) {
     REXGPU_INFO("WebGPU: {} shader modules created, {} rejected", modules_created_,
                 modules_rejected_);
@@ -318,6 +324,8 @@ bool IsBlendable(wgpu::TextureFormat format) {
 bool WebGPUPipelineCache::CreateBindingResources() {
   const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
   const wgpu::ShaderStage stages = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment;
+  // Vertex shaders with memexport also run as compute shaders, with the same constants.
+  const wgpu::ShaderStage constant_stages = stages | wgpu::ShaderStage::Compute;
 
   {
     wgpu::BindGroupLayoutEntry entry{};
@@ -331,10 +339,36 @@ bool WebGPUPipelineCache::CreateBindingResources() {
     shared_memory_layout_ = device.CreateBindGroupLayout(&descriptor);
   }
   {
+    // Fragment memexport: stores go to a writable copy of the shared memory.
+    wgpu::BindGroupLayoutEntry entries[2] = {};
+    entries[0].binding = 0;
+    entries[0].visibility = stages;
+    entries[0].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+    entries[1].binding = 1;
+    entries[1].visibility = wgpu::ShaderStage::Fragment;
+    entries[1].buffer.type = wgpu::BufferBindingType::Storage;
+    wgpu::BindGroupLayoutDescriptor descriptor{};
+    descriptor.label = "xe_shared_memory_memexport";
+    descriptor.entryCount = 2;
+    descriptor.entries = entries;
+    shared_memory_memexport_layout_ = device.CreateBindGroupLayout(&descriptor);
+  }
+  {
+    wgpu::BindGroupLayoutEntry entry{};
+    entry.binding = 0;
+    entry.visibility = wgpu::ShaderStage::Compute;
+    entry.buffer.type = wgpu::BufferBindingType::Storage;
+    wgpu::BindGroupLayoutDescriptor descriptor{};
+    descriptor.label = "xe_shared_memory_compute";
+    descriptor.entryCount = 1;
+    descriptor.entries = &entry;
+    shared_memory_compute_layout_ = device.CreateBindGroupLayout(&descriptor);
+  }
+  {
     wgpu::BindGroupLayoutEntry entries[SPIRVShaderTranslator::kConstantBufferCount] = {};
     for (u32 i = 0; i < SPIRVShaderTranslator::kConstantBufferCount; ++i) {
       entries[i].binding = i;
-      entries[i].visibility = stages;
+      entries[i].visibility = constant_stages;
       entries[i].buffer.type = wgpu::BufferBindingType::Uniform;
       entries[i].buffer.hasDynamicOffset = true;
     }
@@ -416,7 +450,9 @@ const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayout(
   const size_t texture_count = key.size() - 2;
   std::vector<wgpu::BindGroupLayoutEntry> layout_entries(texture_count + sampler_count);
   std::vector<wgpu::BindGroupEntry> group_entries(texture_count + sampler_count);
-  const wgpu::ShaderStage stage = is_pixel ? wgpu::ShaderStage::Fragment : wgpu::ShaderStage::Vertex;
+  const wgpu::ShaderStage stage = is_pixel
+                                      ? wgpu::ShaderStage::Fragment
+                                      : wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Compute;
   for (size_t i = 0; i < texture_count; ++i) {
     wgpu::BindGroupLayoutEntry& entry = layout_entries[i];
     entry.binding = static_cast<u32>(i);
@@ -461,14 +497,15 @@ const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayout(
 }
 
 wgpu::PipelineLayout WebGPUPipelineCache::GetPipelineLayout(const TextureLayout* vertex_textures,
-                                                            const TextureLayout* pixel_textures) {
-  auto key = std::make_pair(vertex_textures, pixel_textures);
+                                                            const TextureLayout* pixel_textures,
+                                                            bool pixel_memexport) {
+  auto key = std::make_tuple(vertex_textures, pixel_textures, pixel_memexport);
   auto it = pipeline_layouts_.find(key);
   if (it != pipeline_layouts_.end()) {
     return it->second;
   }
   const wgpu::BindGroupLayout layouts[] = {
-      shared_memory_layout_,
+      pixel_memexport ? shared_memory_memexport_layout_ : shared_memory_layout_,
       constants_layout_,
       vertex_textures->layout,
       pixel_textures->layout,
@@ -655,7 +692,8 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
       pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr, true);
   pipeline.pipeline =
       CreatePipeline(key, vertex_shader, pixel_shader,
-                     GetPipelineLayout(pipeline.vertex_textures, pipeline.pixel_textures));
+                     GetPipelineLayout(pipeline.vertex_textures, pipeline.pixel_textures,
+                                       IsPixelMemExport(pixel_shader)));
   if (!pipeline.pipeline) {
     ++pipelines_failed_;
   }
@@ -665,6 +703,57 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
   // Failures are kept too, so the error is reported once.
   pipelines_.emplace(key, std::move(pipeline));
   return result;
+}
+
+bool WebGPUPipelineCache::IsPixelMemExport(
+    const WebGPUShader::WebGPUTranslation* pixel_shader) const {
+  // Fragment stores are always enabled in the translator here.
+  return pixel_shader && pixel_shader->GetShader().GetMemExportEMWritten();
+}
+
+wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
+    WebGPUShader::WebGPUTranslation* vertex_shader, const TextureLayout*& vertex_textures_out) {
+  auto it = compute_pipelines_.find(vertex_shader);
+  if (it != compute_pipelines_.end()) {
+    vertex_textures_out = it->second.second;
+    return it->second.first;
+  }
+  const TextureLayout* vertex_textures =
+      GetTextureLayout(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()), false);
+  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  const wgpu::BindGroupLayout layouts[] = {
+      shared_memory_compute_layout_,
+      constants_layout_,
+      vertex_textures->layout,
+  };
+  wgpu::PipelineLayoutDescriptor layout_descriptor{};
+  layout_descriptor.bindGroupLayoutCount = 3;
+  layout_descriptor.bindGroupLayouts = layouts;
+  wgpu::ComputePipelineDescriptor descriptor{};
+  descriptor.label = "xe_vertex_memexport";
+  descriptor.layout = device.CreatePipelineLayout(&layout_descriptor);
+  descriptor.compute.module = vertex_shader->GetShaderModule();
+  descriptor.compute.entryPoint = "main";
+  device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
+  std::string error;
+  command_processor_.GetProvider().GetInstance().WaitAny(
+      device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly,
+                           [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                    wgpu::StringView message) {
+                             if (type != wgpu::ErrorType::NoError) {
+                               error.assign(message.data, message.length);
+                             }
+                           }),
+      UINT64_MAX);
+  if (!error.empty()) {
+    REXGPU_ERROR("WebGPU: vertex shader {:016X} as compute rejected: {}",
+                 vertex_shader->GetShader().GetUcodeDataHash(), error);
+    pipeline = nullptr;
+  }
+  compute_pipelines_.emplace(vertex_shader, std::make_pair(pipeline, vertex_textures));
+  vertex_textures_out = vertex_textures;
+  return pipeline;
 }
 
 wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(

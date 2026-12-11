@@ -2225,7 +2225,7 @@ std::array<spv::Id, 2> SPIRVShaderTranslator::FSIClampAndPackColor(spv::Id color
         builder_->CreateTriBuiltinCall(
             type_float4, ext_inst_glsl_std_450_, GLSLstd450FClamp,
             builder_->createTriOp(spv::OpSelect, type_float4,
-                                  builder_->createUnaryOp(spv::OpIsNan, type_bool4, color_float4),
+                                  CreateIsNan(color_float4),
                                   const_float4_0, color_float4),
             const_float4_minus_32, const_float4_32),
         builder_->makeFloatConstant(32767.0f / 32.0f));
@@ -2268,7 +2268,7 @@ std::array<spv::Id, 2> SPIRVShaderTranslator::FSIClampAndPackColor(spv::Id color
     spv::Id color_clamped = builder_->CreateTriBuiltinCall(
         type_float4, ext_inst_glsl_std_450_, GLSLstd450FClamp,
         builder_->createTriOp(spv::OpSelect, type_float4,
-                              builder_->createUnaryOp(spv::OpIsNan, type_bool4, color_float4),
+                              CreateIsNan(color_float4),
                               const_float4_0, color_float4),
         const_float4_minus_float16_max, const_float4_float16_max);
     for (u32 i = 0; i < 2; ++i) {
@@ -2593,8 +2593,7 @@ spv::Id SPIRVShaderTranslator::FSIFlushNaNAndClampForBlending(spv::Id color_or_a
         color_or_alpha_type, ext_inst_glsl_std_450_, GLSLstd450FClamp,
         builder_->createTriOp(
             spv::OpSelect, color_or_alpha_type,
-            builder_->createUnaryOp(spv::OpIsNan, type_bool_vectors[component_count - 1],
-                                    color_or_alpha),
+            CreateIsNan(color_or_alpha),
             const_float_vectors_0[component_count - 1], color_or_alpha),
         min_value, max_value);
   }

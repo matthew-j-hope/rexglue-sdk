@@ -11,6 +11,8 @@
 
 #include "gpu/xenos/webgpu/webgpu_spirv_util.h"
 
+#include "gpu/xenos/host/webgpu/webgpu_provider.h"
+
 #include <unordered_map>
 
 namespace rex::gpu::webgpu {
@@ -163,6 +165,41 @@ bool SPIRVPushConstantsToUniformBuffer(std::vector<u32>& spirv, u32 set, u32 bin
   }
   spirv.swap(result);
   return true;
+}
+
+wgpu::ComputePipeline CreatePrebuiltComputePipeline(const WebGPUProvider& provider,
+                                                    const u32* code, size_t size_bytes,
+                                                    u32 constants_group, const char* label,
+                                                    std::string& error_out) {
+  error_out.clear();
+  std::vector<u32> spirv(code, code + size_bytes / sizeof(u32));
+  if (!SPIRVPushConstantsToUniformBuffer(spirv, constants_group, 0)) {
+    error_out = "malformed SPIR-V";
+    return nullptr;
+  }
+  const wgpu::Device& device = provider.GetDevice();
+  wgpu::ShaderSourceSPIRV source{};
+  source.codeSize = static_cast<u32>(spirv.size());
+  source.code = spirv.data();
+  wgpu::ShaderModuleDescriptor module_descriptor{};
+  module_descriptor.nextInChain = &source;
+  module_descriptor.label = label;
+  device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  wgpu::ComputePipelineDescriptor descriptor{};
+  descriptor.label = label;
+  descriptor.compute.module = device.CreateShaderModule(&module_descriptor);
+  descriptor.compute.entryPoint = "main";
+  wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
+  provider.GetInstance().WaitAny(
+      device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly,
+                           [&error_out](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                        wgpu::StringView message) {
+                             if (type != wgpu::ErrorType::NoError) {
+                               error_out.assign(message.data, message.length);
+                             }
+                           }),
+      UINT64_MAX);
+  return error_out.empty() ? pipeline : nullptr;
 }
 
 }  // namespace rex::gpu::webgpu

@@ -129,8 +129,7 @@ void SPIRVShaderTranslator::ExportToMemory(u8 export_em) {
       unsigned int component_count = builder_->getNumComponents(element_unflushed);
       em_flushed[em_index] = builder_->createTriOp(
           spv::OpSelect, type_float_vectors[component_count - 1],
-          builder_->createUnaryOp(spv::OpIsNan, type_bool_vectors[component_count - 1],
-                                  element_unflushed),
+          CreateIsNan(element_unflushed),
           const_float_vectors_0[component_count - 1], element_unflushed);
     });
     return em_flushed;

@@ -24,9 +24,12 @@
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+#include "gpu/xenos/pipeline/shader/spirv_system_constants.h"
+#include "gpu/xenos/webgpu/webgpu_shader.h"
 
 namespace rex::gpu {
 class Presenter;
+class SPIRVShader;
 }  // namespace rex::gpu
 
 namespace rex::gpu::webgpu {
@@ -36,6 +39,7 @@ class WebGPUPrimitiveProcessor;
 class WebGPURenderTargetCache;
 class WebGPUProvider;
 class WebGPUSharedMemory;
+class WebGPUTextureCache;
 class WebGPUUploadBufferPool;
 
 /**
@@ -77,6 +81,7 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   WebGPUSharedMemory& GetSharedMemory() { return *shared_memory_; }
 
  protected:
+  void WriteRegister(u32 index, u32 value) override;
   bool SetupContext() override;
   void ShutdownContext() override;
   Shader* LoadShader(xenos::ShaderType shader_type, u32 guest_address, const u32* host_address,
@@ -93,6 +98,12 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   const wgpu::CommandEncoder& EnsureCommandEncoder();
   /** Opens a render pass for the render targets of the last update, unless it is open. */
   bool EnsureRenderPass();
+  bool EnsureMemExportBuffer();
+  /** Runs the memexport of a vertex shader as a compute shader, one invocation per vertex. */
+  void IssueVertexMemExport(const WebGPUShader& vertex_shader,
+                            WebGPUShader::WebGPUTranslation& compute_translation,
+                            SPIRVSystemConstantsInputs constants_inputs, u32 vertex_count,
+                            const std::vector<draw_state::MemExportRange>& ranges);
 
   /**
    * Writes the constant buffers of a draw into the constant pages and returns their bind group
@@ -116,19 +127,26 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   static constexpr u32 kBoolLoopConstantsBindingSize = (8 + 32) * sizeof(u32);
   static constexpr u32 kFetchConstantsBindingSize = 32 * 6 * sizeof(u32);
 
-  /** The front buffer of a swap (the texture of fetch constant 0) in the shared memory. */
+  /** The front buffer of a swap: the texture of fetch constant 0, from the texture cache. */
   struct FrontBuffer {
-    u32 base;
-    u32 size;
+    wgpu::TextureView view;
     u32 width;
     u32 height;
-    /** For the swap shader: base in dwords, pitch, tiled, endian, swizzle, format, padding. */
-    std::array<u32, 8> constants;
+    xenos::TextureFormat format;
+    /** For the swap shader: host swizzle, padding. */
+    std::array<u32, 4> constants;
   };
-  /** @return False when the fetch constant is not a 2D texture in a supported format. */
+  /** @return False when the fetch constant is not a loadable 2D texture. */
   bool GetFrontBuffer(FrontBuffer& front_buffer_out);
+  /**
+   * Bind group of a shader's textures and samplers (placeholders where a texture is missing),
+   * reused within the frame.
+   */
+  wgpu::BindGroup GetTextureBindGroup(const SPIRVShader* shader,
+                                      const wgpu::BindGroupLayout& layout,
+                                      const wgpu::BindGroup& placeholder_bind_group);
   wgpu::RenderPipeline GetSwapPipeline(wgpu::TextureFormat format);
-  /** Untiles the front buffer from the shared memory into the guest output, and submits. */
+  /** Draws the front buffer into the guest output, and submits. */
   bool DrawFrontBuffer(const FrontBuffer& front_buffer, const wgpu::Texture& output);
   /** Debugging: reads back the top left of a color render target, converted to RGBA8. */
   bool ReadRenderTargetRGBA8(const wgpu::Texture& texture, u32 width, u32 height,
@@ -144,12 +162,33 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   std::unique_ptr<WebGPUPrimitiveProcessor> primitive_processor_;
   std::unique_ptr<WebGPUPipelineCache> pipeline_cache_;
   std::unique_ptr<WebGPURenderTargetCache> render_target_cache_;
+  std::unique_ptr<WebGPUTextureCache> texture_cache_;
+  u64 texture_submission_index_ = 0;
+  /** Texture bind groups of the frame, by layout, views and samplers. */
+  struct BindGroupKeyHasher {
+    size_t operator()(const std::vector<uintptr_t>& key) const {
+      size_t hash = 0xCBF29CE484222325ull;
+      for (uintptr_t value : key) {
+        hash = (hash ^ value) * 0x100000001B3ull;
+      }
+      return hash;
+    }
+  };
+  std::unordered_map<std::vector<uintptr_t>, wgpu::BindGroup, BindGroupKeyHasher>
+      texture_bind_groups_;
+  std::vector<uintptr_t> texture_bind_group_key_;
+  std::vector<wgpu::BindGroupEntry> texture_bind_group_entries_;
   wgpu::CommandEncoder command_encoder_;
   wgpu::RenderPassEncoder render_pass_;
   /** Attachments of the open render pass: depth, then color. */
   std::array<const void*, 1 + 4> render_pass_targets_{};
   wgpu::RenderPipeline render_pass_pipeline_;
   wgpu::BindGroup shared_memory_bind_group_;
+  /** The shared memory writable, for vertex shaders with memexport run as compute shaders. */
+  wgpu::BindGroup shared_memory_compute_bind_group_;
+  /** Fragment memexport target, as large as the shared memory, created on first use. */
+  wgpu::Buffer memexport_buffer_;
+  wgpu::BindGroup shared_memory_memexport_bind_group_;
 
   SPIRVShaderTranslator::SystemConstants system_constants_;
   std::vector<std::unique_ptr<ConstantPage>> constant_pages_;
@@ -175,6 +214,9 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 draws_shader_failed_ = 0;
   u64 draws_unsupported_ = 0;
   u64 draws_memexport_skipped_ = 0;
+  u64 draws_memexport_pixel_skipped_ = 0;
+  u64 draws_memexport_vertex_ = 0;
+  u64 draws_memexport_pixel_ = 0;
   wgpu::ShaderModule swap_shader_;
   wgpu::RenderPipeline swap_pipeline_;
   wgpu::TextureFormat swap_pipeline_format_ = wgpu::TextureFormat::Undefined;

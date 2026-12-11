@@ -11,7 +11,10 @@
 
 #pragma once
 
+#include <string>
 #include <vector>
+
+#include <webgpu/webgpu_cpp.h>
 
 #include <rex/types.h>
 
@@ -25,5 +28,19 @@ namespace rex::gpu::webgpu {
  * @return False when the module is malformed. A module without push constants is unchanged.
  */
 bool SPIRVPushConstantsToUniformBuffer(std::vector<u32>& spirv, u32 set, u32 binding);
+
+class WebGPUProvider;
+
+/**
+ * Creates a compute pipeline (entry point "main", automatic layout) from a prebuilt SPIR-V
+ * shader, with its push constants moved to a uniform buffer at binding 0 of constants_group.
+ *
+ * @param error_out Receives the reason when the shader is rejected.
+ * @return Null on failure.
+ */
+wgpu::ComputePipeline CreatePrebuiltComputePipeline(const WebGPUProvider& provider,
+                                                    const u32* code, size_t size_bytes,
+                                                    u32 constants_group, const char* label,
+                                                    std::string& error_out);
 
 }  // namespace rex::gpu::webgpu

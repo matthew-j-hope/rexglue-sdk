@@ -272,7 +272,7 @@ bool WebGPURenderTargetCache::Update(bool is_rasterization_done,
 }
 
 bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
-                                      u32& written_address_out, u32& written_length_out) {
+                                      TextureCache& texture_cache, u32& written_address_out, u32& written_length_out) {
   written_address_out = 0;
   written_length_out = 0;
   draw_state::ResolveRequest resolve_info;
@@ -345,6 +345,9 @@ bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
         }
         pass.DispatchWorkgroups(group_count_x, group_count_y, 1);
         pass.End();
+        // Textures over the written range reload, and the pages stay valid on the GPU.
+        texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                          resolve_info.copy_dest_extent_length);
         written_address_out = resolve_info.copy_dest_extent_start;
         written_length_out = resolve_info.copy_dest_extent_length;
       }
@@ -540,37 +543,12 @@ wgpu::ComputePipeline WebGPURenderTargetCache::GetResolveCopyPipeline(
     return resolve_copy_pipelines_[i];
   }
   const ResolveCopyShaderCode& code = kResolveCopyShaders[i];
-  std::vector<u32> spirv(code.code, code.code + code.size_bytes / sizeof(u32));
   const char* name = draw_state::kResolveCopyShaderInfo[i].debug_name;
-  if (!SPIRVPushConstantsToUniformBuffer(spirv, kResolveCopyConstantsGroup, 0)) {
-    REXGPU_ERROR("WebGPU: cannot patch the resolve shader {}", name);
-    resolve_copy_pipeline_failed_[i] = true;
-    return nullptr;
-  }
-  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
-  wgpu::ShaderSourceSPIRV source{};
-  source.codeSize = static_cast<u32>(spirv.size());
-  source.code = spirv.data();
-  wgpu::ShaderModuleDescriptor module_descriptor{};
-  module_descriptor.nextInChain = &source;
-  module_descriptor.label = name;
-  device.PushErrorScope(wgpu::ErrorFilter::Validation);
-  wgpu::ComputePipelineDescriptor descriptor{};
-  descriptor.label = name;
-  descriptor.compute.module = device.CreateShaderModule(&module_descriptor);
-  descriptor.compute.entryPoint = "main";
-  wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
   std::string error;
-  command_processor_.GetProvider().GetInstance().WaitAny(
-      device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly,
-                           [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
-                                    wgpu::StringView message) {
-                             if (type != wgpu::ErrorType::NoError) {
-                               error.assign(message.data, message.length);
-                             }
-                           }),
-      UINT64_MAX);
-  if (!error.empty()) {
+  wgpu::ComputePipeline pipeline =
+      CreatePrebuiltComputePipeline(command_processor_.GetProvider(), code.code, code.size_bytes,
+                                    kResolveCopyConstantsGroup, name, error);
+  if (!pipeline) {
     REXGPU_ERROR("WebGPU: resolve shader {} rejected: {}", name, error);
     resolve_copy_pipeline_failed_[i] = true;
     return nullptr;

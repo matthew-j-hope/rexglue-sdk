@@ -37,6 +37,7 @@
 #include "gpu/xenos/webgpu/webgpu_primitive_processor.h"
 #include "gpu/xenos/webgpu/webgpu_render_target_cache.h"
 #include "gpu/xenos/webgpu/webgpu_shared_memory.h"
+#include "gpu/xenos/webgpu/webgpu_texture_cache.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 
 namespace rex::gpu::webgpu {
@@ -48,6 +49,16 @@ WebGPUCommandProcessor::WebGPUCommandProcessor(XenosGraphicsDriverBase* graphics
     : CommandProcessor(graphics_system, info, memory, watch, interrupts) {}
 
 WebGPUCommandProcessor::~WebGPUCommandProcessor() = default;
+
+void WebGPUCommandProcessor::WriteRegister(u32 index, u32 value) {
+  CommandProcessor::WriteRegister(index, value);
+  // Texture bindings are only re-evaluated for fetch constants marked as written.
+  if (texture_cache_ && index >= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) &&
+      index <= std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_31_5)) {
+    texture_cache_->TextureFetchConstantWritten(
+        (index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0)) / 6);
+  }
+}
 
 bool WebGPUCommandProcessor::SetupContext() {
   provider_ = static_cast<const WebGPUProvider*>(graphics_system_->GetProvider());
@@ -78,6 +89,13 @@ bool WebGPUCommandProcessor::SetupContext() {
     REXGPU_ERROR("WebGPU: failed to initialize the render target cache");
     return false;
   }
+  texture_cache_ = std::make_unique<WebGPUTextureCache>(*this, *register_file_,
+                                                        GetXenosSettings(), *shared_memory_);
+  if (!texture_cache_->Initialize()) {
+    REXGPU_ERROR("WebGPU: failed to initialize the texture cache");
+    return false;
+  }
+  texture_cache_->BeginSubmission(++texture_submission_index_);
   {
     wgpu::BindGroupEntry entry{};
     entry.binding = 0;
@@ -112,7 +130,12 @@ void WebGPUCommandProcessor::ShutdownContext() {
   swap_shader_ = nullptr;
   render_pass_pipeline_ = nullptr;
   shared_memory_bind_group_ = nullptr;
+  shared_memory_compute_bind_group_ = nullptr;
+  shared_memory_memexport_bind_group_ = nullptr;
+  memexport_buffer_ = nullptr;
   constant_pages_.clear();
+  texture_bind_groups_.clear();
+  texture_cache_.reset();
   render_target_cache_.reset();
   pipeline_cache_.reset();
   primitive_processor_.reset();
@@ -255,10 +278,15 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   if (bound_pixel_shader) {
     pipeline_cache_->AnalyzeShaderUcode(*bound_pixel_shader);
   }
-  // Memexport is not emulated yet (fragment stores are possible in WebGPU, vertex ones are not).
-  bool is_rasterization_done =
-      draw_state::IsRasterizationPotentiallyDone(regs, primitive_polygonal, false);
-  if (regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0 && is_rasterization_done) {
+  // Vertex memexport runs as a compute shader before the draw (WebGPU has no vertex stores);
+  // fragment memexport writes a copy of the shared memory, copied back after the draw.
+  const bool memexport_used_bound_pixel = bound_pixel_shader &&
+                                          bound_pixel_shader->GetMemExportEMWritten() != 0 &&
+                                          edram_mode == xenos::EDRAMMode::kColorDepth;
+  bool is_rasterization_done = draw_state::IsRasterizationPotentiallyDone(
+      regs, primitive_polygonal, memexport_used_bound_pixel);
+  if (regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0 && is_rasterization_done &&
+      !memexport_used_vertex) {
     return true;
   }
   WebGPUShader* pixel_shader = nullptr;
@@ -267,19 +295,26 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
         draw_state::IsPixelShaderNeededWithRasterization(*bound_pixel_shader, regs)) {
       pixel_shader = bound_pixel_shader;
     }
-  } else {
-    if (memexport_used_vertex) {
-      ++draws_memexport_skipped_;
+  } else if (!memexport_used_vertex) {
+    return true;
+  }
+  const bool memexport_used_pixel = pixel_shader && pixel_shader->GetMemExportEMWritten() != 0;
+  if (is_rasterization_done &&
+      !draw_state::IsRasterizationDone(regs, primitive_polygonal, memexport_used_pixel)) {
+    is_rasterization_done = false;
+  }
+  if (!is_rasterization_done) {
+    pixel_shader = nullptr;
+    if (!memexport_used_vertex) {
+      return true;
     }
-    return true;
   }
-  if (memexport_used_vertex || (pixel_shader && pixel_shader->GetMemExportEMWritten())) {
-    // The translator needs memory stores to translate memexport; not emulated yet.
-    ++draws_memexport_skipped_;
-    return true;
+  std::vector<draw_state::MemExportRange> memexport_ranges_vertex, memexport_ranges_pixel;
+  if (memexport_used_vertex) {
+    draw_state::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_vertex);
   }
-  if (!draw_state::IsRasterizationDone(regs, primitive_polygonal, false)) {
-    return true;
+  if (pixel_shader && memexport_used_pixel) {
+    draw_state::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_pixel);
   }
 
   const xenos::reg::RB_DEPTHCONTROL normalized_depth_control =
@@ -329,14 +364,85 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
     return true;
   }
 
+  WebGPUShader::WebGPUTranslation* vertex_compute_translation = nullptr;
+  if (memexport_used_vertex) {
+    vertex_compute_translation = static_cast<WebGPUShader::WebGPUTranslation*>(
+        vertex_shader->GetOrCreateTranslation(
+            pipeline_cache_
+                ->GetCurrentVertexShaderModification(
+                    *vertex_shader, Shader::HostVertexShaderType::kMemExportCompute, 0, false)
+                .value));
+    if (!pipeline_cache_->TranslateShaders(vertex_compute_translation, nullptr)) {
+      vertex_compute_translation = nullptr;
+    }
+  }
+
   if (!RequestVertexBuffers(*vertex_shader)) {
     return false;
   }
+  const u32 used_texture_mask =
+      vertex_shader->GetUsedTextureMaskAfterTranslation() |
+      (pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+  // Texture loads record compute passes and copies, so they come before the render pass.
+  texture_cache_->RequestTextures(used_texture_mask);
+  // The CPU data must be in the pages that memexport leaves partly untouched.
+  for (const auto* ranges : {&memexport_ranges_vertex, &memexport_ranges_pixel}) {
+    for (const draw_state::MemExportRange& range : *ranges) {
+      if (!shared_memory_->RequestRange(range.base_address_dwords << 2, range.size_bytes)) {
+        REXGPU_WARN("WebGPU: failed to request the memexport range at 0x{:08X}",
+                    range.base_address_dwords << 2);
+        return false;
+      }
+    }
+  }
 
-  // Everything recorded outside the render pass (uploads) is done; the pass opens below.
+  const xenos::reg::RB_DEPTHCONTROL normalized_depth_control_early =
+      normalized_depth_control;
+  const wgpu::Limits& limits = provider_->GetLimits();
+  draw_state::HostViewport viewport_info;
+  draw_state::GetHostViewport(GetXenosSettings(), regs, 1, 1, true, limits.maxTextureDimension2D,
+                              limits.maxTextureDimension2D, false, normalized_depth_control_early,
+                              false, true, pixel_shader && pixel_shader->IsDepthWritten(),
+                              viewport_info);
   const u32 normalized_color_mask =
       pixel_shader ? draw_state::GetNormalizedColorMask(regs, pixel_shader->GetWritesColorTargets())
                    : 0;
+  SPIRVSystemConstantsInputs constants_inputs{
+      .primitive_polygonal = primitive_polygonal,
+      .primitive_processing_result = primitive_processing_result,
+      .shader_32bit_index_dma = false,
+      .compute_memexport_vertex_count = 0,
+      .viewport_info = viewport_info,
+      .used_texture_mask = used_texture_mask,
+      .normalized_depth_control = normalized_depth_control,
+      .normalized_color_mask = normalized_color_mask,
+      .edram_fragment_shader_interlock = false,
+      .host_render_targets = true,
+      .draw_resolution_scale_x = 1,
+      .draw_resolution_scale_y = 1,
+      .gamma_render_target_as_unorm16 = false,
+      .fixed_rg16_truncated_to_minus_1_to_1 = false,
+      .fixed_rgba16_truncated_to_minus_1_to_1 = false,
+      .texture_cache = texture_cache_.get(),
+      // No view component swizzles in WebGPU: the shaders swizzle.
+      .write_texture_swizzles = true,
+      .default_texture_host_swizzle = xenos::REXGPU_SWIZZLE_RGBA,
+  };
+
+  if (memexport_used_vertex) {
+    if (vertex_compute_translation && !memexport_ranges_vertex.empty()) {
+      IssueVertexMemExport(*vertex_shader, *vertex_compute_translation, constants_inputs,
+                           primitive_processing_result.guest_draw_vertex_count,
+                           memexport_ranges_vertex);
+    } else {
+      ++draws_memexport_skipped_;
+    }
+  }
+  if (!is_rasterization_done) {
+    return true;
+  }
+
+  // Everything recorded outside the render pass (uploads) is done; the pass opens below.
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
     REXGPU_WARN("WebGPU: failed to update the render targets");
@@ -353,39 +459,16 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
     return true;
   }
 
-  const wgpu::Limits& limits = provider_->GetLimits();
-  draw_state::HostViewport viewport_info;
-  draw_state::GetHostViewport(GetXenosSettings(), regs, 1, 1, true, limits.maxTextureDimension2D,
-                              limits.maxTextureDimension2D, false, normalized_depth_control, false,
-                              true, pixel_shader && pixel_shader->IsDepthWritten(), viewport_info);
   if (!viewport_info.xy_extent[0] || !viewport_info.xy_extent[1]) {
     return true;
   }
+  const bool pixel_memexport = pipeline_cache_->IsPixelMemExport(pixel_shader_translation);
+  if (pixel_memexport && memexport_ranges_pixel.empty()) {
+    // Unknown destinations; the stores would land nowhere that is copied back.
+    ++draws_memexport_pixel_skipped_;
+    return true;
+  }
 
-  const u32 used_texture_mask =
-      vertex_shader->GetUsedTextureMaskAfterTranslation() |
-      (pixel_shader ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
-  const SPIRVSystemConstantsInputs constants_inputs{
-      .primitive_polygonal = primitive_polygonal,
-      .primitive_processing_result = primitive_processing_result,
-      .shader_32bit_index_dma = false,
-      .compute_memexport_vertex_count = 0,
-      .viewport_info = viewport_info,
-      .used_texture_mask = used_texture_mask,
-      .normalized_depth_control = normalized_depth_control,
-      .normalized_color_mask = normalized_color_mask,
-      .edram_fragment_shader_interlock = false,
-      .host_render_targets = true,
-      .draw_resolution_scale_x = 1,
-      .draw_resolution_scale_y = 1,
-      .gamma_render_target_as_unorm16 = false,
-      .fixed_rg16_truncated_to_minus_1_to_1 = false,
-      .fixed_rgba16_truncated_to_minus_1_to_1 = false,
-      .texture_cache = nullptr,
-      // No view component swizzles in WebGPU; the placeholder textures read as they are.
-      .write_texture_swizzles = true,
-      .default_texture_host_swizzle = xenos::REXGPU_SWIZZLE_RGBA,
-  };
   UpdateSPIRVSystemConstants(regs, constants_inputs, system_constants_);
   wgpu::BindGroup constants_bind_group;
   u32 constants_offsets[SPIRVShaderTranslator::kConstantBufferCount];
@@ -393,10 +476,34 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
     return false;
   }
 
+  // Bind groups first: creating them records nothing, but samplers and views must exist.
+  const wgpu::BindGroup vertex_texture_bind_group = GetTextureBindGroup(
+      vertex_shader, vertex_textures->layout, vertex_textures->placeholder_bind_group);
+  const wgpu::BindGroup pixel_texture_bind_group = GetTextureBindGroup(
+      pixel_shader, pixel_textures->layout, pixel_textures->placeholder_bind_group);
+
+  if (pixel_memexport) {
+    // Copy the destinations into the memexport buffer, so the bytes the draw does not write
+    // survive the copy back; a fresh pass binds it.
+    if (!EnsureMemExportBuffer()) {
+      ++draws_memexport_pixel_skipped_;
+      return true;
+    }
+    const wgpu::CommandEncoder& encoder = GetCommandEncoder();
+    for (const draw_state::MemExportRange& range : memexport_ranges_pixel) {
+      const u64 offset = u64(range.base_address_dwords) << 2;
+      encoder.CopyBufferToBuffer(shared_memory_->GetBuffer(), offset, memexport_buffer_, offset,
+                                 range.size_bytes);
+    }
+  }
   if (!EnsureRenderPass()) {
     return true;
   }
   const wgpu::RenderPassEncoder& pass = render_pass_;
+  if (pixel_memexport) {
+    pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetSharedMemoryAndEDRAM,
+                      shared_memory_memexport_bind_group_);
+  }
   if (render_pass_pipeline_.Get() != pipeline.Get()) {
     pass.SetPipeline(pipeline);
     render_pass_pipeline_ = pipeline;
@@ -404,9 +511,8 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetConstants, constants_bind_group,
                     SPIRVShaderTranslator::kConstantBufferCount, constants_offsets);
   pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetTexturesVertex,
-                    vertex_textures->placeholder_bind_group);
-  pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetTexturesPixel,
-                    pixel_textures->placeholder_bind_group);
+                    vertex_texture_bind_group);
+  pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetTexturesPixel, pixel_texture_bind_group);
 
   // Attachments share one size; the viewport may extend past it, the scissor may not.
   u32 attachment_width = 0, attachment_height = 0;
@@ -470,6 +576,18 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
                         index_offset);
     pass.DrawIndexed(vertex_count);
   }
+  if (pixel_memexport) {
+    // The pass ends here; the next draw opens a new one with the read-only shared memory.
+    EndRenderPass();
+    const wgpu::CommandEncoder& encoder = EnsureCommandEncoder();
+    for (const draw_state::MemExportRange& range : memexport_ranges_pixel) {
+      const u64 offset = u64(range.base_address_dwords) << 2;
+      encoder.CopyBufferToBuffer(memexport_buffer_, offset, shared_memory_->GetBuffer(), offset,
+                                 range.size_bytes);
+      shared_memory_->RangeWrittenByGPU(range.base_address_dwords << 2, range.size_bytes);
+    }
+    ++draws_memexport_pixel_;
+  }
   if (render_target_cache_->GetLastUpdateRenderTargets()[1] &&
       provider_->GetSettings().present_render_target.Get() == 2) {
     wgpu::Texture texture = render_target_cache_->GetLastUpdateRenderTargets()[1]->GetTexture();
@@ -483,6 +601,94 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   }
   ++draws_ready_;
   return true;
+}
+
+bool WebGPUCommandProcessor::EnsureMemExportBuffer() {
+  if (memexport_buffer_) {
+    return true;
+  }
+  // As large as the shared memory: memexport addresses are not rebased.
+  wgpu::BufferDescriptor descriptor{};
+  descriptor.label = "xe_memexport";
+  descriptor.size = SharedMemory::kBufferSize;
+  descriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc |
+                     wgpu::BufferUsage::CopyDst;
+  memexport_buffer_ = provider_->GetDevice().CreateBuffer(&descriptor);
+  if (!memexport_buffer_) {
+    return false;
+  }
+  wgpu::BindGroupEntry entries[2] = {};
+  entries[0].binding = 0;
+  entries[0].buffer = shared_memory_->GetBuffer();
+  entries[0].size = SharedMemory::kBufferSize;
+  entries[1].binding = 1;
+  entries[1].buffer = memexport_buffer_;
+  entries[1].size = SharedMemory::kBufferSize;
+  wgpu::BindGroupDescriptor group_descriptor{};
+  group_descriptor.label = "xe_shared_memory_memexport";
+  group_descriptor.layout = pipeline_cache_->GetSharedMemoryMemExportLayout();
+  group_descriptor.entryCount = 2;
+  group_descriptor.entries = entries;
+  shared_memory_memexport_bind_group_ = provider_->GetDevice().CreateBindGroup(&group_descriptor);
+  REXGPU_INFO("WebGPU: created the {} MB fragment memexport buffer",
+              SharedMemory::kBufferSize >> 20);
+  return bool(shared_memory_memexport_bind_group_);
+}
+
+void WebGPUCommandProcessor::IssueVertexMemExport(
+    const WebGPUShader& vertex_shader, WebGPUShader::WebGPUTranslation& compute_translation,
+    SPIRVSystemConstantsInputs constants_inputs, u32 vertex_count,
+    const std::vector<draw_state::MemExportRange>& ranges) {
+  if (!vertex_count) {
+    return;
+  }
+  const WebGPUPipelineCache::TextureLayout* vertex_textures = nullptr;
+  wgpu::ComputePipeline pipeline =
+      pipeline_cache_->GetMemExportComputePipeline(&compute_translation, vertex_textures);
+  if (!pipeline) {
+    ++draws_memexport_skipped_;
+    return;
+  }
+  constants_inputs.compute_memexport_vertex_count = vertex_count;
+  UpdateSPIRVSystemConstants(*register_file_, constants_inputs, system_constants_);
+  wgpu::BindGroup constants_bind_group;
+  u32 constants_offsets[SPIRVShaderTranslator::kConstantBufferCount];
+  if (!UpdateConstants(vertex_shader, nullptr, constants_bind_group, constants_offsets)) {
+    ++draws_memexport_skipped_;
+    return;
+  }
+  const wgpu::BindGroup texture_bind_group = GetTextureBindGroup(
+      &vertex_shader, vertex_textures->layout, vertex_textures->placeholder_bind_group);
+  if (!shared_memory_compute_bind_group_) {
+    wgpu::BindGroupEntry entry{};
+    entry.binding = 0;
+    entry.buffer = shared_memory_->GetBuffer();
+    entry.size = SharedMemory::kBufferSize;
+    wgpu::BindGroupDescriptor descriptor{};
+    descriptor.label = "xe_shared_memory_compute";
+    descriptor.layout = pipeline_cache_->GetSharedMemoryComputeLayout();
+    descriptor.entryCount = 1;
+    descriptor.entries = &entry;
+    shared_memory_compute_bind_group_ = provider_->GetDevice().CreateBindGroup(&descriptor);
+  }
+  const wgpu::ComputePassEncoder pass = GetCommandEncoder().BeginComputePass();
+  pass.SetPipeline(pipeline);
+  pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetSharedMemoryAndEDRAM,
+                    shared_memory_compute_bind_group_);
+  pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetConstants, constants_bind_group,
+                    SPIRVShaderTranslator::kConstantBufferCount, constants_offsets);
+  pass.SetBindGroup(SPIRVShaderTranslator::kDescriptorSetTexturesVertex, texture_bind_group);
+  // One invocation per vertex, as the translator lays the vertices out.
+  const u32 group_count_x = std::min(vertex_count, SPIRVShaderTranslator::kMemExportComputeDispatchX);
+  const u32 group_count_y =
+      (vertex_count + SPIRVShaderTranslator::kMemExportComputeDispatchX - 1) /
+      SPIRVShaderTranslator::kMemExportComputeDispatchX;
+  pass.DispatchWorkgroups(group_count_x, group_count_y, 1);
+  pass.End();
+  for (const draw_state::MemExportRange& range : ranges) {
+    shared_memory_->RangeWrittenByGPU(range.base_address_dwords << 2, range.size_bytes);
+  }
+  ++draws_memexport_vertex_;
 }
 
 WebGPUCommandProcessor::ConstantPage* WebGPUCommandProcessor::GetConstantPage(size_t index) {
@@ -693,7 +899,8 @@ bool WebGPUCommandProcessor::IssueCopy() {
     return true;
   }
   u32 written_address, written_length;
-  if (!render_target_cache_->Resolve(*shared_memory_, written_address, written_length)) {
+  if (!render_target_cache_->Resolve(*shared_memory_, *texture_cache_, written_address,
+                                     written_length)) {
     return false;
   }
   // The color source is remembered for present_render_target.
@@ -709,48 +916,60 @@ bool WebGPUCommandProcessor::IssueCopy() {
   return true;
 }
 
-bool WebGPUCommandProcessor::GetFrontBuffer(FrontBuffer& front_buffer_out) {
-  const xenos::TextureFetch fetch = register_file_->GetTextureFetch(0);
-  if (fetch.type != xenos::FetchConstantType::kTexture ||
-      fetch.dimension != xenos::DataDimension::k2DOrStacked || fetch.base_address == 0) {
-    return false;
+wgpu::BindGroup WebGPUCommandProcessor::GetTextureBindGroup(
+    const SPIRVShader* shader, const wgpu::BindGroupLayout& layout,
+    const wgpu::BindGroup& placeholder_bind_group) {
+  if (!shader) {
+    return placeholder_bind_group;
   }
-  u32 format;
-  switch (fetch.format) {
-    case xenos::TextureFormat::k_8_8_8_8:
-      format = 0;
-      break;
-    case xenos::TextureFormat::k_2_10_10_10:
-      format = 1;
-      break;
-    default: {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        REXGPU_WARN("WebGPU: front buffer format {} is not read yet",
-                    static_cast<u32>(fetch.format));
-      }
-      return false;
+  const auto& textures = shader->GetTextureBindingsAfterTranslation();
+  const auto& samplers = shader->GetSamplerBindingsAfterTranslation();
+  if (textures.empty() && samplers.empty()) {
+    return placeholder_bind_group;
+  }
+  texture_bind_group_key_.clear();
+  texture_bind_group_key_.push_back(reinterpret_cast<uintptr_t>(layout.Get()));
+  texture_bind_group_entries_.clear();
+  texture_bind_group_entries_.resize(textures.size() + samplers.size());
+  u32 binding = 0;
+  for (const SPIRVShader::TranslatedTextureBinding& texture : textures) {
+    wgpu::TextureView view = texture_cache_->GetActiveBindingView(
+        texture.fetch_constant, texture.dimension, static_cast<bool>(texture.is_signed));
+    if (!view) {
+      view = pipeline_cache_->GetPlaceholderView(texture.dimension);
     }
+    texture_bind_group_key_.push_back(reinterpret_cast<uintptr_t>(view.Get()));
+    wgpu::BindGroupEntry& entry = texture_bind_group_entries_[binding];
+    entry.binding = binding++;
+    entry.textureView = std::move(view);
   }
-  const u32 width = fetch.size_2d.width + 1;
-  const u32 height = fetch.size_2d.height + 1;
-  // Row pitch in texels, a multiple of 32.
-  const u32 pitch = fetch.pitch ? (fetch.pitch << 5) : ((width + 31) & ~u32(31));
-  const u32 rows = fetch.tiled ? ((height + 31) & ~u32(31)) : height;
-  front_buffer_out.base = fetch.base_address << 12;
-  front_buffer_out.size = pitch * rows * 4;
-  front_buffer_out.width = width;
-  front_buffer_out.height = height;
-  front_buffer_out.constants = {front_buffer_out.base >> 2,
-                                pitch,
-                                u32(fetch.tiled),
-                                static_cast<u32>(fetch.endianness),
-                                u32(fetch.swizzle),
-                                format,
-                                0,
-                                0};
-  return true;
+  for (const SPIRVShader::SamplerBinding& sampler_binding : samplers) {
+    wgpu::Sampler sampler =
+        texture_cache_->UseSampler(texture_cache_->GetSamplerParameters(sampler_binding));
+    texture_bind_group_key_.push_back(reinterpret_cast<uintptr_t>(sampler.Get()));
+    wgpu::BindGroupEntry& entry = texture_bind_group_entries_[binding];
+    entry.binding = binding++;
+    entry.sampler = std::move(sampler);
+  }
+  auto it = texture_bind_groups_.find(texture_bind_group_key_);
+  if (it != texture_bind_groups_.end()) {
+    return it->second;
+  }
+  wgpu::BindGroupDescriptor descriptor{};
+  descriptor.layout = layout;
+  descriptor.entryCount = texture_bind_group_entries_.size();
+  descriptor.entries = texture_bind_group_entries_.data();
+  wgpu::BindGroup group = provider_->GetDevice().CreateBindGroup(&descriptor);
+  texture_bind_groups_.emplace(texture_bind_group_key_, group);
+  return group;
+}
+
+bool WebGPUCommandProcessor::GetFrontBuffer(FrontBuffer& front_buffer_out) {
+  u32 host_swizzle;
+  front_buffer_out.view = texture_cache_->RequestSwapTexture(
+      front_buffer_out.width, front_buffer_out.height, front_buffer_out.format, host_swizzle);
+  front_buffer_out.constants = {host_swizzle, 0, 0, 0};
+  return front_buffer_out.view != nullptr;
 }
 
 wgpu::RenderPipeline WebGPUCommandProcessor::GetSwapPipeline(wgpu::TextureFormat format) {
@@ -758,15 +977,11 @@ wgpu::RenderPipeline WebGPUCommandProcessor::GetSwapPipeline(wgpu::TextureFormat
     return swap_pipeline_;
   }
   // Reads the front buffer from the shared memory: untiles, swaps bytes and swizzles.
+  // Copies the front buffer texture, applying the swizzle that WebGPU views cannot.
   static const char kSwapShader[] = R"(
-@group(0) @binding(0) var<storage, read> memory : array<u32>;
+@group(0) @binding(0) var source : texture_2d_array<f32>;
 struct Constants {
-  base_dwords : u32,
-  pitch : u32,
-  tiled : u32,
-  endian : u32,
   swizzle : u32,
-  format : u32,
 }
 @group(0) @binding(1) var<uniform> constants : Constants;
 
@@ -775,39 +990,8 @@ struct Constants {
   return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn tiled_offset(x : i32, y : i32, pitch : u32) -> i32 {
-  let aligned_pitch = i32((pitch + 31u) & ~31u);
-  let macro_offset = ((x >> 5) + (y >> 5) * (aligned_pitch >> 5)) << 9;
-  let micro = ((x & 7) + ((y & 0xE) << 2)) << 2;
-  let offset = macro_offset + ((micro & ~0xF) << 1) + (micro & 0xF) + ((y & 1) << 4);
-  return ((offset & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset & 0x1C0) << 2) +
-         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset & 0x3F);
-}
-
 @fragment fn fs(@builtin(position) position : vec4f) -> @location(0) vec4f {
-  let x = i32(position.x);
-  let y = i32(position.y);
-  var offset : u32;
-  if (constants.tiled != 0u) {
-    offset = u32(tiled_offset(x, y, constants.pitch));
-  } else {
-    offset = (u32(y) * constants.pitch + u32(x)) * 4u;
-  }
-  var value = memory[constants.base_dwords + (offset >> 2u)];
-  // Endianness: 1 8-in-16, 2 8-in-32, 3 16-in-32.
-  if (constants.endian == 1u || constants.endian == 2u) {
-    value = ((value >> 8u) & 0x00FF00FFu) | ((value << 8u) & 0xFF00FF00u);
-  }
-  if (constants.endian == 2u || constants.endian == 3u) {
-    value = (value >> 16u) | (value << 16u);
-  }
-  var components : vec4f;
-  if (constants.format == 0u) {
-    components = unpack4x8unorm(value);
-  } else {
-    components = vec4f(f32(value & 0x3FFu) / 1023.0, f32((value >> 10u) & 0x3FFu) / 1023.0,
-                       f32((value >> 20u) & 0x3FFu) / 1023.0, f32(value >> 30u) / 3.0);
-  }
+  let components = textureLoad(source, vec2i(position.xy), 0, 0);
   var result : vec4f;
   for (var i = 0u; i < 4u; i++) {
     let component = (constants.swizzle >> (3u * i)) & 7u;
@@ -860,7 +1044,7 @@ bool WebGPUCommandProcessor::DrawFrontBuffer(const FrontBuffer& front_buffer,
   }
   wgpu::BindGroupEntry entries[2] = {};
   entries[0].binding = 0;
-  entries[0].buffer = shared_memory_->GetBuffer();
+  entries[0].textureView = front_buffer.view;
   entries[1].binding = 1;
   entries[1].buffer = constants_buffer;
   entries[1].offset = constants_offset;
@@ -894,17 +1078,25 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   }
   Submit();
   primitive_processor_->EndFrame();
+  // Dawn keeps objects alive while submitted work uses them, so textures may go at once.
+  texture_bind_groups_.clear();
+  texture_cache_->CompletedSubmissionUpdated(texture_submission_index_);
+  texture_cache_->BeginSubmission(++texture_submission_index_);
+  texture_cache_->BeginFrame();
   ++swap_count_;
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
         "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} unsupported, {} "
-        "with memexport skipped; {} pipelines; {} clears, {} skipped; {} resolve copies, {} skipped; "
-        "last resolve source {}x{} format {} samples {}",
+        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport; {} pipelines; {} clears, {} skipped; {} resolve copies, {} skipped; "
+        "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
         draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_unsupported_,
-        draws_memexport_skipped_, pipeline_cache_->GetPipelineCount(),
+        draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
+        draws_memexport_pixel_,
+        pipeline_cache_->GetPipelineCount(),
         render_target_cache_->GetClearCount(), render_target_cache_->GetClearSkippedCount(),
         render_target_cache_->GetResolveCopyCount(),
-        render_target_cache_->GetResolveCopySkippedCount(),
+        render_target_cache_->GetResolveCopySkippedCount(), texture_cache_->GetLoadCount(),
+        texture_cache_->GetLoadFailedCount(),
         last_resolve_texture_ ? last_resolve_texture_.GetWidth() : 0,
         last_resolve_texture_ ? last_resolve_texture_.GetHeight() : 0,
         last_resolve_texture_ ? static_cast<u32>(last_resolve_texture_.GetFormat()) : 0,
@@ -969,8 +1161,7 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   }
   frame_resolves_.clear();
   FrontBuffer front_buffer;
-  if (!GetFrontBuffer(front_buffer) ||
-      !shared_memory_->RequestRange(front_buffer.base, front_buffer.size)) {
+  if (!GetFrontBuffer(front_buffer)) {
     return;
   }
   // The texture may be padded; the swap packet gives the visible size.

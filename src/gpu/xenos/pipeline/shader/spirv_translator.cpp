@@ -375,13 +375,39 @@ void SPIRVShaderTranslator::StartTranslation() {
     }
 
     // Shared memory uint[] SSBOs of 128 MB or larger packed in std430 without padding.
+    const bool memexport_separate = memexport_used && IsPixelShader() &&
+                                    features_.fragment_memexport_separate_binding;
+    buffers_memexport_ = spv::NoResult;
+    if (memexport_separate) {
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeRuntimeArray(type_uint));
+      builder_->addDecoration(id_vector_temp_.back(), spv::DecorationArrayStride, sizeof(u32));
+      spv::Id type_memexport = builder_->makeStructType(id_vector_temp_, "XeMemExport");
+      builder_->addMemberName(type_memexport, 0, "memexport");
+      builder_->addMemberDecoration(type_memexport, 0, spv::DecorationRestrict);
+      builder_->addMemberDecoration(type_memexport, 0, spv::DecorationOffset, 0);
+      builder_->addDecoration(type_memexport, features_.spirv_version >= spv::Spv_1_3
+                                                  ? spv::DecorationBlock
+                                                  : spv::DecorationBufferBlock);
+      buffers_memexport_ = builder_->createVariable(
+          spv::NoPrecision,
+          features_.spirv_version >= spv::Spv_1_3 ? spv::StorageClassStorageBuffer
+                                                  : spv::StorageClassUniform,
+          type_memexport, "xe_memexport");
+      builder_->addDecoration(buffers_memexport_, spv::DecorationDescriptorSet,
+                              static_cast<int>(kDescriptorSetSharedMemoryAndEDRAM));
+      builder_->addDecoration(buffers_memexport_, spv::DecorationBinding, 1);
+      if (features_.spirv_version >= spv::Spv_1_4) {
+        main_interface_.push_back(buffers_memexport_);
+      }
+    }
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeRuntimeArray(type_uint));
     builder_->addDecoration(id_vector_temp_.back(), spv::DecorationArrayStride, sizeof(u32));
     spv::Id type_shared_memory = builder_->makeStructType(id_vector_temp_, "XeSharedMemory");
     builder_->addMemberName(type_shared_memory, 0, "shared_memory");
     builder_->addMemberDecoration(type_shared_memory, 0, spv::DecorationRestrict);
-    if (!memexport_used) {
+    if (!memexport_used || memexport_separate) {
       builder_->addMemberDecoration(type_shared_memory, 0, spv::DecorationNonWritable);
     }
     builder_->addMemberDecoration(type_shared_memory, 0, spv::DecorationOffset, 0);
@@ -1422,7 +1448,9 @@ void SPIRVShaderTranslator::ProcessAllocInstruction(const ParsedAllocInstruction
     CloseExecConditionals();
   }
 
-  if (export_em) {
+  // Without memexport support for this translation (vertex shaders drawn without memory stores
+  // on hosts running the memexport as a compute shader), the variables do not exist.
+  if (export_em && IsMemoryExportUsed()) {
     ExportToMemory(export_em);
     builder_->createStore(const_uint_0_, var_main_memexport_data_written_);
     u8 export_em_remaining = export_em;
@@ -1433,7 +1461,7 @@ void SPIRVShaderTranslator::ProcessAllocInstruction(const ParsedAllocInstruction
     }
   }
 
-  if (start_memexport) {
+  if (start_memexport && IsMemoryExportUsed()) {
     builder_->createStore(const_float4_0, var_main_memexport_address_);
   }
 }
@@ -3289,6 +3317,10 @@ void SPIRVShaderTranslator::StoreResult(const InstructionResult& result, spv::Id
     } break;
     case InstructionStorageTarget::kPosition: {
       REX_ASSERT(IsVertexShader());
+      if (output_per_vertex_ == spv::NoResult) {
+        // A vertex shader run as a compute shader for its memexport has no position output.
+        break;
+      }
       id_vector_inner_temp_.clear();
       id_vector_inner_temp_.push_back(builder_->makeIntConstant(kOutputPerVertexMemberPosition));
       target_pointer = builder_->createAccessChain(spv::StorageClassOutput, output_per_vertex_,
@@ -3327,7 +3359,7 @@ void SPIRVShaderTranslator::StoreResult(const InstructionResult& result, spv::Id
       if (!can_store_memexport_address) {
         return;
       }
-      if (!GetCurrentShader().GetMemExportEMWritten()) {
+      if (!IsMemoryExportUsed()) {
         return;
       }
       target_pointer = var_main_memexport_address_;
@@ -3335,6 +3367,9 @@ void SPIRVShaderTranslator::StoreResult(const InstructionResult& result, spv::Id
     case InstructionStorageTarget::kExportData: {
       REX_ASSERT((GetCurrentShader().GetMemExportEMWritten() &
                   (static_cast<u8>(1) << result.storage_index)) != 0);
+      if (!IsMemoryExportUsed()) {
+        return;
+      }
       target_pointer = var_main_memexport_data_[result.storage_index];
       if (target_pointer != spv::NoResult) {
         REX_ASSERT(var_main_memexport_data_written_ != spv::NoResult);
@@ -3727,6 +3762,15 @@ void SPIRVShaderTranslator::StoreUint32ToSharedMemory(spv::Id value, spv::Id add
     }
   };
 
+  if (buffers_memexport_ != spv::NoResult) {
+    // One writable binding covering all of the shared memory.
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(const_int_0_);
+    id_vector_temp_.push_back(address_dwords_int);
+    store(builder_->createAccessChain(storage_class, buffers_memexport_, id_vector_temp_));
+    return;
+  }
+
   u32 binding_count_log2 = GetSharedMemoryStorageBufferCountLog2();
 
   if (!binding_count_log2) {
@@ -3763,6 +3807,31 @@ void SPIRVShaderTranslator::StoreUint32ToSharedMemory(spv::Id value, spv::Id add
   }
 
   binding_switch.MakeEndSwitch();
+}
+
+spv::Id SPIRVShaderTranslator::CreateIsNan(spv::Id value) {
+  const unsigned int component_count = builder_->getNumComponents(value);
+  const spv::Id type_bool_result = component_count > 1
+                                       ? builder_->makeVectorType(type_bool, component_count)
+                                       : type_bool;
+  if (!features_.tint_restrictions) {
+    return builder_->createUnaryOp(spv::OpIsNan, type_bool_result, value);
+  }
+  const spv::Id type_uint_value =
+      component_count > 1 ? builder_->makeVectorType(type_uint, component_count) : type_uint;
+  auto smear = [&](u32 constant) -> spv::Id {
+    spv::Id scalar = builder_->makeUintConstant(constant);
+    if (component_count == 1) {
+      return scalar;
+    }
+    std::vector<spv::Id> components(component_count, scalar);
+    return builder_->makeCompositeConstant(type_uint_value, components);
+  };
+  spv::Id magnitude = builder_->createBinOp(
+      spv::OpBitwiseAnd, type_uint_value,
+      builder_->createUnaryOp(spv::OpBitcast, type_uint_value, value), smear(0x7FFFFFFFu));
+  return builder_->createBinOp(spv::OpUGreaterThan, type_bool_result, magnitude,
+                               smear(0x7F800000u));
 }
 
 spv::Id SPIRVShaderTranslator::PWLGammaToLinear(spv::Id gamma, bool gamma_pre_saturated) {
