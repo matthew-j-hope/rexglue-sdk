@@ -158,6 +158,9 @@ class WebGPUTextureCache final : public TextureCache {
 
   std::array<wgpu::ComputePipeline, kLoadShaderCount> load_pipelines_{};
   wgpu::ComputePipeline expand_pipeline_;
+  // Scratch buffers of texture loads (load, float conversion, expansion), reused and grown:
+  // commands run in queue order, and Dawn would zero-fill every new buffer.
+  std::array<wgpu::Buffer, 3> load_scratch_buffers_;
   std::array<bool, kLoadShaderCount> load_pipeline_failed_{};
 
   std::unordered_map<u32, wgpu::Sampler> samplers_;

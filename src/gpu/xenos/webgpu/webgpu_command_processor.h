@@ -239,6 +239,8 @@ class WebGPUCommandProcessor final : public CommandProcessor {
     std::vector<draw_state::MemExportRange> ranges;
   };
   std::vector<PendingMemExportReadback> pending_memexport_readbacks_;
+  // Unmapped readback buffers for reuse (Dawn would zero-fill every new buffer).
+  std::vector<wgpu::Buffer> free_memexport_readback_buffers_;
 
   // Command processor thread time per section, printed with the stats every 600 swaps.
   enum ProfileSection : u32 {

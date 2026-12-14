@@ -12,6 +12,7 @@
 #include "gpu/xenos/webgpu/webgpu_texture_cache.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <numeric>
 #include <string>
@@ -642,14 +643,18 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
 
   const WebGPUProvider& provider = command_processor_.GetProvider();
   const wgpu::Device& device = provider.GetDevice();
-  auto create_scratch = [&]() {
-    wgpu::BufferDescriptor descriptor{};
-    descriptor.label = "xe_texture_load";
-    descriptor.size = host_buffer_size;
-    descriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
-    return device.CreateBuffer(&descriptor);
+  auto create_scratch = [&](size_t slot) -> wgpu::Buffer {
+    wgpu::Buffer& buffer = load_scratch_buffers_[slot];
+    if (!buffer || buffer.GetSize() < host_buffer_size) {
+      wgpu::BufferDescriptor descriptor{};
+      descriptor.label = "xe_texture_load";
+      descriptor.size = std::max(std::bit_ceil(u64(host_buffer_size)), UINT64_C(1) << 20);
+      descriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+      buffer = device.CreateBuffer(&descriptor);
+    }
+    return buffer;
   };
-  wgpu::Buffer scratch = create_scratch();
+  wgpu::Buffer scratch = create_scratch(0);
   if (!scratch) {
     return false;
   }
@@ -800,7 +805,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
   wgpu::Buffer converted;
   if (pipeline_float_convert) {
     // A separate destination: one dispatch cannot read and write the same buffer.
-    converted = create_scratch();
+    converted = create_scratch(1);
     if (!converted) {
       return false;
     }
@@ -853,7 +858,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
   // Expand regions: every level and layer, whole rows of the RGBA8 pitch.
   std::vector<std::pair<wgpu::BindGroup, std::array<u32, 2>>> expand_dispatches;
   if (expand) {
-    converted = create_scratch();
+    converted = create_scratch(2);
     if (!converted) {
       return false;
     }

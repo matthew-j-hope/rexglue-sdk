@@ -127,6 +127,7 @@ void WebGPUCommandProcessor::ShutdownContext() {
     REXGPU_INFO("WebGPU: {} draws, {} without a pipeline", draws_ready_, draws_pipeline_failed_);
   }
   pending_memexport_readbacks_.clear();
+  free_memexport_readback_buffers_.clear();
   last_resolve_texture_ = nullptr;
   swap_pipeline_ = nullptr;
   swap_shader_ = nullptr;
@@ -732,9 +733,23 @@ void WebGPUCommandProcessor::ReadbackMemExport(
   descriptor.label = "xe_memexport_readback";
   descriptor.size = rex::RoundUpPow2(total_size, u64(4));
   descriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
-  wgpu::Buffer readback = provider_->GetDevice().CreateBuffer(&descriptor);
+  wgpu::Buffer readback;
+  for (auto it = free_memexport_readback_buffers_.begin();
+       it != free_memexport_readback_buffers_.end(); ++it) {
+    if (it->GetSize() >= descriptor.size) {
+      readback = std::move(*it);
+      free_memexport_readback_buffers_.erase(it);
+      break;
+    }
+  }
   if (!readback) {
-    return;
+    const u64 size = descriptor.size;
+    descriptor.size = std::max(std::bit_ceil(size), UINT64_C(64) << 10);
+    readback = provider_->GetDevice().CreateBuffer(&descriptor);
+    descriptor.size = size;
+    if (!readback) {
+      return;
+    }
   }
   EndRenderPass();
   const wgpu::CommandEncoder& encoder = EnsureCommandEncoder();
@@ -785,6 +800,10 @@ void WebGPUCommandProcessor::FlushMemExportReadbacks() {
       source += rex::RoundUpPow2(u64(range.size_bytes), u64(4));
     }
     readback.buffer.Unmap();
+    // A few sizes repeat every frame; keep a bounded pool.
+    if (free_memexport_readback_buffers_.size() < 32) {
+      free_memexport_readback_buffers_.push_back(std::move(readback.buffer));
+    }
   }
   pending_memexport_readbacks_.clear();
   ++memexport_readback_flushes_;
