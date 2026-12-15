@@ -776,33 +776,43 @@ void WebGPUCommandProcessor::ReadbackMemExport(
                                readback, offset, size);
     offset += size;
   }
-  pending_memexport_readbacks_.push_back({std::move(readback), descriptor.size, ranges});
+  // Submitted now and mapped at once: the map then completes when the GPU gets this far, usually
+  // long before the guest syncs, instead of after all the frame's later work.
+  Submit();
+  auto map_status = std::make_shared<u8>(0);
+  wgpu::Future map_future = readback.MapAsync(
+      wgpu::MapMode::Read, 0, descriptor.size, wgpu::CallbackMode::WaitAnyOnly,
+      [map_status](wgpu::MapAsyncStatus status, wgpu::StringView) {
+        *map_status = status == wgpu::MapAsyncStatus::Success ? 1 : 2;
+      });
+  pending_memexport_readbacks_.push_back({std::move(readback), descriptor.size, ranges,
+                                         map_future, std::move(map_status), swap_count_});
   ++memexport_readbacks_;
 }
 
-void WebGPUCommandProcessor::FlushMemExportReadbacks() {
+void WebGPUCommandProcessor::FlushMemExportReadbacks(bool wait_all) {
   if (pending_memexport_readbacks_.empty()) {
     return;
   }
   ProfileScope profile(profile_us_, kProfileReadback);
-  Submit();
-  // Map all, then wait in order: the later ones are usually done once the first is.
-  std::vector<wgpu::Future> futures;
-  std::vector<u8> mapped(pending_memexport_readbacks_.size(), 0);
-  futures.reserve(pending_memexport_readbacks_.size());
-  for (size_t i = 0; i < pending_memexport_readbacks_.size(); ++i) {
-    PendingMemExportReadback& readback = pending_memexport_readbacks_[i];
-    u8* mapped_flag = &mapped[i];
-    futures.push_back(readback.buffer.MapAsync(
-        wgpu::MapMode::Read, 0, readback.size, wgpu::CallbackMode::WaitAnyOnly,
-        [mapped_flag](wgpu::MapAsyncStatus status, wgpu::StringView) {
-          *mapped_flag = status == wgpu::MapAsyncStatus::Success;
-        }));
-  }
-  for (size_t i = 0; i < pending_memexport_readbacks_.size(); ++i) {
-    PendingMemExportReadback& readback = pending_memexport_readbacks_[i];
-    provider_->Wait(futures[i]);
-    if (!mapped[i]) {
+  const bool deferred =
+      !wait_all && provider_->GetSettings().memexport_readback_deferred.Get();
+  // The maps were requested with the copies; deliver in order (later ones finish after earlier).
+  size_t delivered = 0;
+  for (; delivered < pending_memexport_readbacks_.size(); ++delivered) {
+    PendingMemExportReadback& readback = pending_memexport_readbacks_[delivered];
+    if (!*readback.map_status) {
+      if (deferred && swap_count_ < readback.swap + 2) {
+        // Only a poll; one not done yet waits for a later sync point with all after it.
+        provider_->Wait(readback.map_future, 0);
+        if (!*readback.map_status) {
+          break;
+        }
+      } else {
+        provider_->Wait(readback.map_future);
+      }
+    }
+    if (*readback.map_status != 1) {
       REXGPU_ERROR("WebGPU: failed to map a memexport readback buffer");
       continue;
     }
@@ -821,13 +831,14 @@ void WebGPUCommandProcessor::FlushMemExportReadbacks() {
       free_memexport_readback_buffers_.push_back(std::move(readback.buffer));
     }
   }
-  pending_memexport_readbacks_.clear();
+  pending_memexport_readbacks_.erase(pending_memexport_readbacks_.begin(),
+                                     pending_memexport_readbacks_.begin() + delivered);
   ++memexport_readback_flushes_;
 }
 
 void WebGPUCommandProcessor::MakeGpuWritesVisible() {
   if (provider_) {
-    FlushMemExportReadbacks();
+    FlushMemExportReadbacks(false);
   }
 }
 
@@ -1435,7 +1446,7 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (!graphics_system_ || !provider_) {
     return;
   }
-  FlushMemExportReadbacks();
+  FlushMemExportReadbacks(false);
   ProfileScope profile(profile_us_, kProfileSwap);
   Submit();
   primitive_processor_->EndFrame();

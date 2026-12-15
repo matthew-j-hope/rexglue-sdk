@@ -111,7 +111,12 @@ class WebGPUCommandProcessor final : public CommandProcessor {
    */
   void ReadbackMemExport(const std::vector<draw_state::MemExportRange>& ranges);
   /** Waits for the recorded memexport readbacks and copies them to guest memory, in order. */
-  void FlushMemExportReadbacks();
+  /**
+   * @param wait_all Wait for every pending readback; otherwise, with
+   *        memexport_readback_deferred, deliver only those already done (in order), and wait only
+   *        for those 2 or more swaps old.
+   */
+  void FlushMemExportReadbacks(bool wait_all = true);
   void MakeGpuWritesVisible() override;
   /** Runs the memexport of a vertex shader as a compute shader, one invocation per vertex. */
   void IssueVertexMemExport(const WebGPUShader& vertex_shader,
@@ -262,6 +267,12 @@ class WebGPUCommandProcessor final : public CommandProcessor {
     wgpu::Buffer buffer;
     u64 size;
     std::vector<draw_state::MemExportRange> ranges;
+    /** The map is requested when the copy is submitted, so it waits only for work up to it. */
+    wgpu::Future map_future;
+    /** 0 while mapping, 1 mapped, 2 failed; shared with the map callback. */
+    std::shared_ptr<u8> map_status;
+    /** swap_count_ when the export was drawn. */
+    u64 swap;
   };
   std::vector<PendingMemExportReadback> pending_memexport_readbacks_;
   // Unmapped readback buffers for reuse (Dawn would zero-fill every new buffer).

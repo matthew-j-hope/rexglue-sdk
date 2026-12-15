@@ -32,6 +32,12 @@ class WebGPUSettings : public SettingOwner {
               "default: with D3D12's FXC (about 10 s per pipeline here) the skipped draws leave the "
               "title's Kinect start-up waiting forever",
               kInitOnly);
+  REX_SETTING(bool, memexport_readback_deferred, false,
+              "Memexport readback: at guest sync points, deliver the readbacks that are done and "
+              "leave the rest for a later one (at most 2 frames late, and all before the command "
+              "processor idles) instead of waiting for the GPU. The guest may see memexport "
+              "results a frame late",
+              kInitOnly);
   REX_SETTING(bool, web_canvas, true,
               "Browser: present each frame through a WebGPU canvas and hand it to the page as an "
               "ImageBitmap (no copy through the CPU). Off: read the frame back into wasm memory "
