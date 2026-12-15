@@ -341,9 +341,13 @@ bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
     }
     u32 dump_base, dump_row_length_used, dump_rows, dump_pitch;
     resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
-    if (!pipeline || !DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch) ||
+    // The dumps and the copy share one compute pass: each dispatch sees the previous one's
+    // writes. The shared memory upload records copies, so it goes first, outside the pass.
+    wgpu::ComputePassEncoder pass;
+    if (!pipeline ||
         !shared_memory.RequestRange(resolve_info.copy_dest_extent_start,
-                                    resolve_info.copy_dest_extent_length)) {
+                                    resolve_info.copy_dest_extent_length) ||
+        !DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch, &pass)) {
       ++resolve_copy_skipped_count_;
     } else {
       ++resolve_copy_count_;
@@ -382,19 +386,23 @@ bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
           group_descriptor.entries = entries[i];
           groups[i] = provider.CreateBindGroupCached(group_descriptor);
         }
-        wgpu::ComputePassEncoder pass = command_processor_.GetCommandEncoder().BeginComputePass();
+        if (!pass) {
+          pass = command_processor_.GetCommandEncoder().BeginComputePass();
+        }
         pass.SetPipeline(pipeline);
         for (u32 i = 0; i < 3; ++i) {
           pass.SetBindGroup(i, groups[i]);
         }
         pass.DispatchWorkgroups(group_count_x, group_count_y, 1);
-        pass.End();
         // Textures over the written range reload, and the pages stay valid on the GPU.
         texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                           resolve_info.copy_dest_extent_length);
         written_address_out = resolve_info.copy_dest_extent_start;
         written_length_out = resolve_info.copy_dest_extent_length;
       }
+    }
+    if (pass) {
+      pass.End();
     }
   }
 
@@ -858,21 +866,24 @@ $SAMPLE$$LOAD$$PACK$$STORE$}
 }
 
 bool WebGPURenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_length_used,
-                                                u32 dump_rows, u32 dump_pitch) {
+                                                u32 dump_rows, u32 dump_pitch,
+                                                wgpu::ComputePassEncoder* shared_pass) {
   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
                                  dump_rectangles_);
   if (dump_rectangles_.empty()) {
     return true;
   }
   return DumpRectangles(dump_rectangles_.data(), dump_rectangles_.size(), dump_base,
-                        dump_row_length_used, dump_pitch);
+                        dump_row_length_used, dump_pitch, shared_pass);
 }
 
 bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rectangles,
                                              size_t rectangle_count, u32 dump_base,
-                                             u32 dump_row_length_used, u32 dump_pitch) {
+                                             u32 dump_row_length_used, u32 dump_pitch,
+                                             wgpu::ComputePassEncoder* shared_pass) {
   const WebGPUProvider& provider = command_processor_.GetProvider();
-  wgpu::ComputePassEncoder pass;
+  wgpu::ComputePassEncoder own_pass;
+  wgpu::ComputePassEncoder& pass = shared_pass ? *shared_pass : own_pass;
   bool all_dumped = true;
   for (size_t rectangle_index = 0; rectangle_index < rectangle_count; ++rectangle_index) {
     const ResolveCopyDumpRectangle& rectangle = rectangles[rectangle_index];
@@ -951,8 +962,8 @@ bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rec
           1);
     }
   }
-  if (pass) {
-    pass.End();
+  if (own_pass) {
+    own_pass.End();
   }
   return all_dumped;
 }
@@ -981,77 +992,98 @@ void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
   const WebGPUProvider& provider = command_processor_.GetProvider();
   const wgpu::Texture& texture = dest.GetTexture();
   const u32 width = texture.GetWidth(), height = texture.GetHeight();
-  for (const Transfer& transfer : transfers) {
-    if (!transfer.source) {
-      continue;
+  // 1. Each source's part of the range, in the guest EDRAM layout, all in one compute pass: the
+  // transfers into one target cover disjoint tile ranges, so the dumps don't overlap.
+  std::vector<const Transfer*>& dumped = transfers_dumped_;
+  dumped.clear();
+  {
+    wgpu::ComputePassEncoder dump_pass;
+    for (const Transfer& transfer : transfers) {
+      if (!transfer.source) {
+        continue;
+      }
+      const RenderTargetKey source_key = transfer.source->GetKey();
+      const u32 source_pitch = source_key.GetPitchTiles();
+      const u32 length = transfer.end_tiles - transfer.start_tiles;
+      if (!source_pitch || !length) {
+        continue;
+      }
+      const u32 rows = (length + source_pitch - 1) / source_pitch;
+      const ResolveCopyDumpRectangle dump_rectangle(transfer.source, 0, rows, 0,
+                                                    length - (rows - 1) * source_pitch);
+      if (!DumpRectangles(&dump_rectangle, 1, transfer.start_tiles, source_pitch, source_pitch,
+                          &dump_pass)) {
+        ++transfer_skipped_count_;
+        continue;
+      }
+      dumped.push_back(&transfer);
     }
-    // 1. The source's part of the range, in the guest EDRAM layout.
-    const RenderTargetKey source_key = transfer.source->GetKey();
-    const u32 source_pitch = source_key.GetPitchTiles();
-    const u32 length = transfer.end_tiles - transfer.start_tiles;
-    if (!source_pitch || !length) {
-      continue;
+    if (dump_pass) {
+      dump_pass.End();
     }
-    const u32 rows = (length + source_pitch - 1) / source_pitch;
-    const ResolveCopyDumpRectangle dump_rectangle(transfer.source, 0, rows, 0,
-                                                  length - (rows - 1) * source_pitch);
-    if (!DumpRectangles(&dump_rectangle, 1, transfer.start_tiles, source_pitch, source_pitch)) {
-      ++transfer_skipped_count_;
-      continue;
-    }
-    // 2. Unpacked into the destination over the rectangles of the range.
+  }
+  if (dumped.empty()) {
+    return;
+  }
+
+  // 2. Unpacked into the destination over the rectangles of each range, in one render pass.
+  const u32 constants[4] = {dest_key.GetPitchTiles(), dest_key.base_tiles, 0, 0};
+  wgpu::Buffer constants_buffer;
+  u32 constants_offset;
+  if (!command_processor_.AllocateStableUniform(constants, sizeof(constants), constants_buffer,
+                                                   constants_offset)) {
+    transfer_skipped_count_ += dumped.size();
+    return;
+  }
+  wgpu::BindGroupEntry entries[2] = {};
+  entries[0].binding = 0;
+  entries[0].buffer = edram_buffer_;
+  entries[1].binding = 1;
+  entries[1].buffer = constants_buffer;
+  entries[1].offset = constants_offset;
+  entries[1].size = sizeof(constants);
+  wgpu::BindGroupDescriptor group_descriptor{};
+  group_descriptor.layout = transfer_bind_group_layout_;
+  group_descriptor.entryCount = 2;
+  group_descriptor.entries = entries;
+  const wgpu::BindGroup group = provider.CreateBindGroupCached(group_descriptor);
+
+  wgpu::RenderPassEncoder pass;
+  for (const Transfer* transfer : dumped) {
     Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
     const u32 rectangle_count =
-        transfer.GetRectangles(dest_key.base_tiles, dest_key.GetPitchTiles(),
-                               dest_key.msaa_samples, dest_key.Is64bpp(), rectangles, cutout);
+        transfer->GetRectangles(dest_key.base_tiles, dest_key.GetPitchTiles(),
+                                dest_key.msaa_samples, dest_key.Is64bpp(), rectangles, cutout);
     if (!rectangle_count) {
       continue;
     }
-    const u32 constants[4] = {dest_key.GetPitchTiles(), dest_key.base_tiles, 0, 0};
-    wgpu::Buffer constants_buffer;
-    u32 constants_offset;
-    if (!command_processor_.AllocateStableUniform(constants, sizeof(constants),
-                                                     constants_buffer, constants_offset)) {
-      ++transfer_skipped_count_;
-      continue;
+    if (!pass) {
+      wgpu::RenderPassColorAttachment color_attachment{};
+      wgpu::RenderPassDepthStencilAttachment depth_attachment{};
+      // Browsers reject a non-finite clear value even when the pass loads depth (the default is
+      // NaN).
+      depth_attachment.depthClearValue = 0.0f;
+      wgpu::RenderPassDescriptor pass_descriptor{};
+      if (dest_key.is_depth) {
+        depth_attachment.view = dest.GetView();
+        depth_attachment.depthLoadOp = wgpu::LoadOp::Load;
+        depth_attachment.depthStoreOp = wgpu::StoreOp::Store;
+        depth_attachment.stencilLoadOp = wgpu::LoadOp::Load;
+        depth_attachment.stencilStoreOp = wgpu::StoreOp::Store;
+        pass_descriptor.depthStencilAttachment = &depth_attachment;
+      } else {
+        color_attachment.view = dest.GetView();
+        color_attachment.depthSlice = wgpu::kDepthSliceUndefined;
+        color_attachment.loadOp = wgpu::LoadOp::Load;
+        color_attachment.storeOp = wgpu::StoreOp::Store;
+        pass_descriptor.colorAttachmentCount = 1;
+        pass_descriptor.colorAttachments = &color_attachment;
+      }
+      pass = command_processor_.GetCommandEncoder().BeginRenderPass(&pass_descriptor);
+      pass.SetBindGroup(0, group);
+      pass.SetViewport(0.0f, 0.0f, static_cast<f32>(width), static_cast<f32>(height), 0.0f,
+                       1.0f);
     }
-    wgpu::BindGroupEntry entries[2] = {};
-    entries[0].binding = 0;
-    entries[0].buffer = edram_buffer_;
-    entries[1].binding = 1;
-    entries[1].buffer = constants_buffer;
-    entries[1].offset = constants_offset;
-    entries[1].size = sizeof(constants);
-    wgpu::BindGroupDescriptor group_descriptor{};
-    group_descriptor.layout = transfer_bind_group_layout_;
-    group_descriptor.entryCount = 2;
-    group_descriptor.entries = entries;
-    wgpu::BindGroup group = provider.CreateBindGroupCached(group_descriptor);
-
-    wgpu::RenderPassColorAttachment color_attachment{};
-    wgpu::RenderPassDepthStencilAttachment depth_attachment{};
-    // Browsers reject a non-finite clear value even when the pass loads depth (the default is NaN).
-    depth_attachment.depthClearValue = 0.0f;
-    wgpu::RenderPassDescriptor pass_descriptor{};
-    if (dest_key.is_depth) {
-      depth_attachment.view = dest.GetView();
-      depth_attachment.depthLoadOp = wgpu::LoadOp::Load;
-      depth_attachment.depthStoreOp = wgpu::StoreOp::Store;
-      depth_attachment.stencilLoadOp = wgpu::LoadOp::Load;
-      depth_attachment.stencilStoreOp = wgpu::StoreOp::Store;
-      pass_descriptor.depthStencilAttachment = &depth_attachment;
-    } else {
-      color_attachment.view = dest.GetView();
-      color_attachment.depthSlice = wgpu::kDepthSliceUndefined;
-      color_attachment.loadOp = wgpu::LoadOp::Load;
-      color_attachment.storeOp = wgpu::StoreOp::Store;
-      pass_descriptor.colorAttachmentCount = 1;
-      pass_descriptor.colorAttachments = &color_attachment;
-    }
-    wgpu::RenderPassEncoder pass =
-        command_processor_.GetCommandEncoder().BeginRenderPass(&pass_descriptor);
-    pass.SetBindGroup(0, group);
-    pass.SetViewport(0.0f, 0.0f, static_cast<f32>(width), static_cast<f32>(height), 0.0f, 1.0f);
     for (u32 i = 0; i < rectangle_count; ++i) {
       const Transfer::Rectangle& rectangle = rectangles[i];
       const u32 x = std::min(rectangle.x_pixels * GetDrawResolutionScaleX(), width);
@@ -1078,8 +1110,10 @@ void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
         pass.Draw(3);
       }
     }
-    pass.End();
     ++transfer_count_;
+  }
+  if (pass) {
+    pass.End();
   }
 }
 

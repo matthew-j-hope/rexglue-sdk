@@ -856,7 +856,9 @@ WebGPUCommandProcessor::ConstantPage* WebGPUCommandProcessor::GetConstantPage(si
     auto page = std::make_unique<ConstantPage>();
     wgpu::BufferDescriptor descriptor{};
     descriptor.label = "xe_constants";
-    descriptor.size = kConstantPageSize;
+    // Bindings are as large as the layout says but take only the bytes written in the page
+    // (UpdateConstants), so the last one may reach past kConstantPageSize.
+    descriptor.size = kConstantPageSize + kFloatConstantsBindingSize;
     descriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
     page->buffer = provider_->GetDevice().CreateBuffer(&descriptor);
     if (!page->buffer) {
@@ -873,7 +875,7 @@ WebGPUCommandProcessor::ConstantPage* WebGPUCommandProcessor::GetConstantPage(si
     group_descriptor.entryCount = SPIRVShaderTranslator::kConstantBufferCount;
     group_descriptor.entries = entries;
     page->bind_group = provider_->GetDevice().CreateBindGroup(&group_descriptor);
-    page->data.resize(kConstantPageSize);
+    page->data.resize(kConstantPageSize + kFloatConstantsBindingSize);
     constant_pages_.push_back(std::move(page));
   }
   return constant_pages_[index].get();
@@ -1029,10 +1031,16 @@ bool WebGPUCommandProcessor::UpdateConstants(
     }
   }
   if (changed) {
+    // Each buffer takes only the bytes it uses: a shader reads just its packed float constants,
+    // so the rest of a binding may overlap the next buffers (uniform bindings may overlap). Full
+    // 4 KB float blocks made the per-submit WriteBuffer copies the browser's largest GPU cost.
+    auto used_size = [&](u32 i) {
+      return std::max(std::min(constants_last_[i].size(), size_t(kBindingSizes[i])), size_t(16));
+    };
     // A new page holds all buffers, as one bind group covers one buffer.
     size_t needed = 0;
     for (u32 i = 0; i < SPIRVShaderTranslator::kConstantBufferCount; ++i) {
-      needed += rex::RoundUpPow2(size_t(kBindingSizes[i]), size_t(alignment));
+      needed += rex::RoundUpPow2(used_size(i), size_t(alignment));
     }
     if (page->used + needed > kConstantPageSize) {
       page = get_page(++constant_page_current_);
@@ -1046,11 +1054,12 @@ bool WebGPUCommandProcessor::UpdateConstants(
         continue;
       }
       const size_t offset = rex::RoundUpPow2(page->used, size_t(alignment));
-      std::memset(page->data.data() + offset, 0, kBindingSizes[i]);
+      const size_t size = used_size(i);
+      std::memset(page->data.data() + offset, 0, size);
       std::memcpy(page->data.data() + offset, constants_last_[i].data(),
-                  std::min(constants_last_[i].size(), size_t(kBindingSizes[i])));
+                  std::min(constants_last_[i].size(), size));
       constants_offsets_[i] = static_cast<u32>(offset);
-      page->used = offset + kBindingSizes[i];
+      page->used = offset + size;
     }
     constants_valid_ = true;
   }

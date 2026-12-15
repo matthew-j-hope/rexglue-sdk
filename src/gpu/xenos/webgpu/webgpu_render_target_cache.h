@@ -126,10 +126,15 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
  private:
   void ResolveClear(const draw_state::ResolveRequest& resolve_info);
   /** Writes the render targets covering an EDRAM range into the EDRAM buffer. */
-  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
-  /** Writes the given rectangles of render targets into the EDRAM buffer. */
+  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch,
+                         wgpu::ComputePassEncoder* shared_pass = nullptr);
+  /**
+   * Writes the given rectangles of render targets into the EDRAM buffer. With shared_pass the
+   * dispatches go into that compute pass (begun if null), which the caller ends.
+   */
   bool DumpRectangles(const ResolveCopyDumpRectangle* rectangles, size_t rectangle_count,
-                      u32 dump_base, u32 dump_row_length_used, u32 dump_pitch);
+                      u32 dump_base, u32 dump_row_length_used, u32 dump_pitch,
+                      wgpu::ComputePassEncoder* shared_pass = nullptr);
   /**
    * Copies the EDRAM contents of the transfer sources into a render target taking ownership of
    * their range, through the EDRAM buffer: the sources are dumped as the guest layout, then a
@@ -180,6 +185,8 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   std::array<bool, size_t(draw_state::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipeline_failed_{};
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
+  // The transfers of a PerformTransfers call whose sources were dumped.
+  std::vector<const Transfer*> transfers_dumped_;
   /** Keyed on the resource format and sample count. */
   wgpu::BindGroupLayout transfer_bind_group_layout_;
   wgpu::PipelineLayout transfer_pipeline_layout_;

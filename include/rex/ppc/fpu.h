@@ -279,6 +279,24 @@ inline constexpr u16 kExp2Positive[2048] = {
 
 namespace rex::ppc {
 
+/**
+ * Computes a * b + c with a single rounding (fmadd and its variants), as std::fma does.
+ *
+ * WebAssembly has no scalar fused multiply add, so std::fma there is a software routine and was
+ * about a tenth of a game thread. When a and b are both exact floats (the usual case: the
+ * single-precision instructions and most double ones), their product is exact in a double, so
+ * a * b + c rounds once and equals std::fma bit for bit. Anything else (NaNs included) takes
+ * std::fma.
+ */
+[[nodiscard]] inline f64 FusedMultiplyAdd(f64 a, f64 b, f64 c) noexcept {
+#if defined(__wasm__)
+  if (static_cast<f64>(static_cast<f32>(a)) == a && static_cast<f64>(static_cast<f32>(b)) == b) {
+    return a * b + c;
+  }
+#endif
+  return std::fma(a, b, c);
+}
+
 inline constexpr u32 kSign32 = 0x80000000u;
 inline constexpr u32 kQuiet32 = 0x00400000u;
 inline constexpr u32 kInfinity32 = 0x7F800000u;
