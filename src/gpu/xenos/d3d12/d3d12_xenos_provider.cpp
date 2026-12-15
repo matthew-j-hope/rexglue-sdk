@@ -9,60 +9,25 @@
  *              See LICENSE file in the project root for full license text.
  */
 
-#include <array>
-#include <memory>
-
-#include <rex/driver.h>
-#include <rex/driver_registration.h>
-#include <rex/driver_module.h>
-#include <rex/gpu/graphics_driver.h>
-#include <rex/gpu/graphics_system.h>
-
-#include "gpu/xenos/xenos_counters.h"
-#include "gpu/xenos/xenos_graphics_driver_base.h"
+#include "gpu/xenos/xenos_provider_module.h"
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
 #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
 
 namespace rex::gpu::d3d12 {
 
-namespace {
-
-std::unique_ptr<IDriver> CreateDriver() {
-  return std::make_unique<D3D12XenosGraphicsDriver>();
-}
-
-constexpr std::array<InterfaceType, 1> kRequired = {IGraphicsSystem::kInterface};
-
-constexpr std::array<DriverRegistration, 1> kDrivers = {
-    DriverRegistration{DriverType::kGraphics, "d3d12", GraphicsFamily::kXenos, &CreateDriver}};
-
-}  // namespace
-
-class D3D12XenosProvider final : public IModule, public IDriverModule {
- public:
-  REX_MODULE_SERVES(::rex::IDriverModule)
-
-  std::string_view GetName() const override { return "rexgpu-xenos-d3d12"; }
-  std::span<const InterfaceType> GetRequiredInterfaces() const override { return kRequired; }
-  [[nodiscard]] Result<void> Connect(IInterfaceFactory& factory) override {
-    rex::memory::SetTagName(rex::gpu::kGPU, "GPU");
-    rex::gpu::RegisterXenosCounters();
-    if (auto* graphics = factory.Get<IGraphicsSystem>()) {
-      XenosGraphicsDriverBase::SetGraphicsSettings(&graphics->GetSettings());
-    }
-    if (!rex::gpu::d3d12::D3D12Provider::IsD3D12APIAvailable()) {
+struct D3D12XenosProviderTraits {
+  using Driver = D3D12XenosGraphicsDriver;
+  static constexpr std::string_view kDriverName = "d3d12";
+  static constexpr std::string_view kModuleName = "rexgpu-xenos-d3d12";
+  static Result<void> CheckAvailable() {
+    if (!D3D12Provider::IsD3D12APIAvailable()) {
       return Err(ErrorCategory::kRuntime, "Direct3D 12 is not available");
     }
     return {};
   }
-  void Disconnect() override { XenosGraphicsDriverBase::SetGraphicsSettings(nullptr); }
-  [[nodiscard]] Result<void> Init() override { return {}; }
-  void Shutdown() override {}
-  IInterface* QueryInterface(std::string_view name, u32 version) override {
-    return FindModuleInterface<IDriverModule>(*this, name, version);
-  }
-  std::span<const DriverRegistration> GetDrivers() const override { return kDrivers; }
 };
+
+using D3D12XenosProvider = XenosProviderModule<D3D12XenosProviderTraits>;
 
 }  // namespace rex::gpu::d3d12
 

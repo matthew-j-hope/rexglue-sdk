@@ -13,6 +13,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -173,8 +174,15 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   wgpu::BindGroup GetTextureBindGroup(const SPIRVShader* shader,
                                       const wgpu::BindGroupLayout& layout,
                                       const wgpu::BindGroup& placeholder_bind_group);
-  wgpu::RenderPipeline GetSwapPipeline(wgpu::TextureFormat format);
-  /** Draws the front buffer into the guest output, and submits. */
+  /** With luma, alpha holds the luma of the result, for FXAA. */
+  wgpu::RenderPipeline GetSwapPipeline(wgpu::TextureFormat format, bool luma);
+  wgpu::RenderPipeline GetFXAAPipeline(wgpu::TextureFormat format, bool extreme);
+  /** True when the swap draws through FXAA (gpu.xenos.swap_post_effect). */
+  bool IsSwapFXAAEnabled() const;
+  /**
+   * Draws the front buffer into the guest output, through FXAA when enabled (the gamma ramp into
+   * an intermediate texture with luma in alpha, then FXAA into the output), and submits.
+   */
   bool DrawFrontBuffer(const FrontBuffer& front_buffer, const wgpu::Texture& output);
   /**
    * Browser output, with no presenter: draws the front buffer into an RGBA8 texture and reads it
@@ -337,8 +345,13 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   std::array<u64, kProfileCount> profile_us_{};
   std::chrono::steady_clock::time_point profile_start_ = std::chrono::steady_clock::now();
   wgpu::ShaderModule swap_shader_;
-  wgpu::RenderPipeline swap_pipeline_;
-  wgpu::TextureFormat swap_pipeline_format_ = wgpu::TextureFormat::Undefined;
+  // Keyed on the output format, and 1 for the luma variant.
+  std::map<std::pair<wgpu::TextureFormat, bool>, wgpu::RenderPipeline> swap_pipelines_;
+  wgpu::ShaderModule fxaa_shader_;
+  // Keyed on the output format, and 1 for the extreme quality variant.
+  std::map<std::pair<wgpu::TextureFormat, bool>, wgpu::RenderPipeline> fxaa_pipelines_;
+  wgpu::Sampler fxaa_sampler_;
+  wgpu::Texture fxaa_source_texture_;
 };
 
 }  // namespace rex::gpu::webgpu

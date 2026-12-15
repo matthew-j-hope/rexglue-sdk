@@ -264,6 +264,13 @@ std::unique_ptr<RenderTargetCache::RenderTarget> WebGPURenderTargetCache::Create
     return nullptr;
   }
   wgpu::TextureView view = texture.CreateView();
+  // Once per guest MSAA mode: 2x is drawn as host 4x, with guessed sample positions in transfers.
+  const u32 msaa_mode = std::min(static_cast<u32>(key.msaa_samples), u32(2));
+  if (!(msaa_modes_logged_ & (u32(1) << msaa_mode))) {
+    msaa_modes_logged_ |= u32(1) << msaa_mode;
+    REXGPU_INFO("WebGPU: first render target with {}x MSAA: {} ({} host samples)",
+                u32(1) << msaa_mode, label, descriptor.sampleCount);
+  }
   return std::make_unique<WebGPURenderTarget>(key, std::move(texture), std::move(view));
 }
 

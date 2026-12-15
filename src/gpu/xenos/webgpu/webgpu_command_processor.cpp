@@ -144,7 +144,11 @@ void WebGPUCommandProcessor::ShutdownContext() {
   pending_memexport_readbacks_.clear();
   free_memexport_readback_buffers_.clear();
   last_resolve_texture_ = nullptr;
-  swap_pipeline_ = nullptr;
+  swap_pipelines_.clear();
+  fxaa_pipelines_.clear();
+  fxaa_shader_ = nullptr;
+  fxaa_sampler_ = nullptr;
+  fxaa_source_texture_ = nullptr;
   swap_shader_ = nullptr;
   render_pass_pipeline_ = nullptr;
   shared_memory_bind_group_ = nullptr;
@@ -1196,9 +1200,11 @@ bool WebGPUCommandProcessor::GetFrontBuffer(FrontBuffer& front_buffer_out) {
   return front_buffer_out.view != nullptr;
 }
 
-wgpu::RenderPipeline WebGPUCommandProcessor::GetSwapPipeline(wgpu::TextureFormat format) {
-  if (swap_pipeline_ && swap_pipeline_format_ == format) {
-    return swap_pipeline_;
+wgpu::RenderPipeline WebGPUCommandProcessor::GetSwapPipeline(wgpu::TextureFormat format,
+                                                             bool luma) {
+  wgpu::RenderPipeline& pipeline = swap_pipelines_[{format, luma}];
+  if (pipeline) {
+    return pipeline;
   }
   // Copies the front buffer texture, applying the swizzle that WebGPU views cannot and the
   // guest's gamma ramp: the 256 entry table (DC_LUT_30_COLOR, 10 bits per channel, blue in the
@@ -1235,7 +1241,7 @@ fn apply_pwl(value : f32, channel : u32) -> f32 {
   return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-@fragment fn fs(@builtin(position) position : vec4f) -> @location(0) vec4f {
+fn swap_color(position : vec4f) -> vec3f {
   let components = textureLoad(source, vec2i(position.xy), 0, 0);
   var result : vec4f;
   for (var i = 0u; i < 4u; i++) {
@@ -1251,7 +1257,17 @@ fn apply_pwl(value : f32, channel : u32) -> f32 {
     result[i] = select(apply_table(result[i], i), apply_pwl(result[i], i),
                        constants.use_pwl != 0u);
   }
-  return vec4f(result.rgb, 1.0);
+  return result.rgb;
+}
+
+@fragment fn fs(@builtin(position) position : vec4f) -> @location(0) vec4f {
+  return vec4f(swap_color(position), 1.0);
+}
+
+// For FXAA, which reads the luma from alpha.
+@fragment fn fs_luma(@builtin(position) position : vec4f) -> @location(0) vec4f {
+  let rgb = swap_color(position);
+  return vec4f(rgb, dot(rgb, vec3f(0.299, 0.587, 0.114)));
 }
 )";
   const wgpu::Device& device = provider_->GetDevice();
@@ -1267,7 +1283,7 @@ fn apply_pwl(value : f32, channel : u32) -> f32 {
   target.format = format;
   wgpu::FragmentState fragment{};
   fragment.module = swap_shader_;
-  fragment.entryPoint = "fs";
+  fragment.entryPoint = luma ? "fs_luma" : "fs";
   fragment.targetCount = 1;
   fragment.targets = &target;
   wgpu::RenderPipelineDescriptor descriptor{};
@@ -1275,9 +1291,97 @@ fn apply_pwl(value : f32, channel : u32) -> f32 {
   descriptor.vertex.module = swap_shader_;
   descriptor.vertex.entryPoint = "vs";
   descriptor.fragment = &fragment;
-  swap_pipeline_ = device.CreateRenderPipeline(&descriptor);
-  swap_pipeline_format_ = format;
-  return swap_pipeline_;
+  pipeline = device.CreateRenderPipeline(&descriptor);
+  return pipeline;
+}
+
+bool WebGPUCommandProcessor::IsSwapFXAAEnabled() const {
+  const SwapPostEffect effect = GetActualSwapPostEffect();
+  return effect == SwapPostEffect::kFXAA || effect == SwapPostEffect::kFXAAExtreme;
+}
+
+wgpu::RenderPipeline WebGPUCommandProcessor::GetFXAAPipeline(wgpu::TextureFormat format,
+                                                             bool extreme) {
+  wgpu::RenderPipeline& pipeline = fxaa_pipelines_[{format, extreme}];
+  if (pipeline) {
+    return pipeline;
+  }
+  // The Vulkan and D3D12 swap FXAA (FXAA 3.11 console style), as a full-screen draw. The source
+  // holds the gamma-corrected color with its luma in alpha.
+  static const char kFXAAShader[] = R"(
+@group(0) @binding(0) var source : texture_2d<f32>;
+@group(0) @binding(1) var source_sampler : sampler;
+
+const kLumaWeights = vec3f(0.299, 0.587, 0.114);
+
+@vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4f {
+  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn fxaa(position : vec4f, edge_threshold : f32, edge_threshold_min : f32,
+        span_max : f32) -> vec4f {
+  let dir_reduce_mul = 0.125;
+  let dir_reduce_min = 1.0 / 128.0;
+  let texel = 1.0 / vec2f(textureDimensions(source));
+  let uv = position.xy * texel;
+  let rgbm = textureSampleLevel(source, source_sampler, uv, 0.0);
+  let luma_m = rgbm.a;
+  let luma_nw = textureSampleLevel(source, source_sampler, uv + vec2f(-texel.x, -texel.y), 0.0).a;
+  let luma_ne = textureSampleLevel(source, source_sampler, uv + vec2f(texel.x, -texel.y), 0.0).a;
+  let luma_sw = textureSampleLevel(source, source_sampler, uv + vec2f(-texel.x, texel.y), 0.0).a;
+  let luma_se = textureSampleLevel(source, source_sampler, uv + vec2f(texel.x, texel.y), 0.0).a;
+  let luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+  let luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+  var result = rgbm.rgb;
+  if (luma_max - luma_min >= max(edge_threshold_min, luma_max * edge_threshold)) {
+    var dir = vec2f(-((luma_nw + luma_ne) - (luma_sw + luma_se)),
+                    (luma_nw + luma_sw) - (luma_ne + luma_se));
+    let dir_reduce =
+        max((luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * dir_reduce_mul), dir_reduce_min);
+    let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, vec2f(-span_max), vec2f(span_max)) * texel;
+    let rgb_a = 0.5 * (textureSampleLevel(source, source_sampler, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+                       textureSampleLevel(source, source_sampler, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+    let rgb_b = rgb_a * 0.5 +
+                0.25 * (textureSampleLevel(source, source_sampler, uv + dir * -0.5, 0.0).rgb +
+                        textureSampleLevel(source, source_sampler, uv + dir * 0.5, 0.0).rgb);
+    let luma_b = dot(rgb_b, kLumaWeights);
+    result = select(rgb_b, rgb_a, luma_b < luma_min || luma_b > luma_max);
+  }
+  return vec4f(result, 1.0);
+}
+
+@fragment fn fs(@builtin(position) position : vec4f) -> @location(0) vec4f {
+  return fxaa(position, 0.166, 0.0833, 8.0);
+}
+
+@fragment fn fs_extreme(@builtin(position) position : vec4f) -> @location(0) vec4f {
+  return fxaa(position, 0.063, 0.0312, 12.0);
+}
+)";
+  const wgpu::Device& device = provider_->GetDevice();
+  if (!fxaa_shader_) {
+    fxaa_shader_ = provider_->CreateWGSLModule("xe_fxaa", kFXAAShader);
+    wgpu::SamplerDescriptor sampler_descriptor{};
+    sampler_descriptor.magFilter = wgpu::FilterMode::Linear;
+    sampler_descriptor.minFilter = wgpu::FilterMode::Linear;
+    fxaa_sampler_ = device.CreateSampler(&sampler_descriptor);
+  }
+  wgpu::ColorTargetState target{};
+  target.format = format;
+  wgpu::FragmentState fragment{};
+  fragment.module = fxaa_shader_;
+  fragment.entryPoint = extreme ? "fs_extreme" : "fs";
+  fragment.targetCount = 1;
+  fragment.targets = &target;
+  wgpu::RenderPipelineDescriptor descriptor{};
+  descriptor.label = "xe_fxaa";
+  descriptor.vertex.module = fxaa_shader_;
+  descriptor.vertex.entryPoint = "vs";
+  descriptor.fragment = &fragment;
+  pipeline = device.CreateRenderPipeline(&descriptor);
+  return pipeline;
 }
 
 #if REX_PLATFORM_EMSCRIPTEN
@@ -1457,7 +1561,22 @@ void WebGPUCommandProcessor::ReadBackFrontBuffer(u32 frontbuffer_width, u32 fron
 
 bool WebGPUCommandProcessor::DrawFrontBuffer(const FrontBuffer& front_buffer,
                                              const wgpu::Texture& output) {
-  wgpu::RenderPipeline pipeline = GetSwapPipeline(output.GetFormat());
+  const bool fxaa = IsSwapFXAAEnabled();
+  // With FXAA the gamma ramp goes into a float texture the size of the output, luma in alpha.
+  wgpu::Texture swap_target = output;
+  if (fxaa) {
+    if (!fxaa_source_texture_ || fxaa_source_texture_.GetWidth() != output.GetWidth() ||
+        fxaa_source_texture_.GetHeight() != output.GetHeight()) {
+      wgpu::TextureDescriptor descriptor{};
+      descriptor.label = "xe_fxaa_source";
+      descriptor.size = {output.GetWidth(), output.GetHeight(), 1};
+      descriptor.format = wgpu::TextureFormat::RGBA16Float;
+      descriptor.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+      fxaa_source_texture_ = provider_->GetDevice().CreateTexture(&descriptor);
+    }
+    swap_target = fxaa_source_texture_;
+  }
+  wgpu::RenderPipeline pipeline = GetSwapPipeline(swap_target.GetFormat(), fxaa);
   wgpu::Buffer constants_buffer;
   u32 constants_offset;
   // The gamma ramp registers, as written by the guest.
@@ -1491,19 +1610,41 @@ bool WebGPUCommandProcessor::DrawFrontBuffer(const FrontBuffer& front_buffer,
   group_descriptor.entryCount = 3;
   group_descriptor.entries = entries;
   wgpu::BindGroup group = provider_->GetDevice().CreateBindGroup(&group_descriptor);
-  wgpu::RenderPassColorAttachment attachment{};
-  attachment.view = output.CreateView();
-  attachment.depthSlice = wgpu::kDepthSliceUndefined;
-  attachment.loadOp = wgpu::LoadOp::Clear;
-  attachment.storeOp = wgpu::StoreOp::Store;
-  wgpu::RenderPassDescriptor pass_descriptor{};
-  pass_descriptor.colorAttachmentCount = 1;
-  pass_descriptor.colorAttachments = &attachment;
-  wgpu::RenderPassEncoder pass = GetCommandEncoder().BeginRenderPass(&pass_descriptor);
-  pass.SetPipeline(pipeline);
-  pass.SetBindGroup(0, group);
-  pass.Draw(3);
-  pass.End();
+  auto draw = [this](const wgpu::Texture& target, const wgpu::RenderPipeline& draw_pipeline,
+                     const wgpu::BindGroup& draw_group) {
+    wgpu::RenderPassColorAttachment attachment{};
+    attachment.view = target.CreateView();
+    attachment.depthSlice = wgpu::kDepthSliceUndefined;
+    attachment.loadOp = wgpu::LoadOp::Clear;
+    attachment.storeOp = wgpu::StoreOp::Store;
+    wgpu::RenderPassDescriptor pass_descriptor{};
+    pass_descriptor.colorAttachmentCount = 1;
+    pass_descriptor.colorAttachments = &attachment;
+    wgpu::RenderPassEncoder pass = GetCommandEncoder().BeginRenderPass(&pass_descriptor);
+    pass.SetPipeline(draw_pipeline);
+    pass.SetBindGroup(0, draw_group);
+    pass.Draw(3);
+    pass.End();
+  };
+  draw(swap_target, pipeline, group);
+  if (fxaa) {
+    const wgpu::RenderPipeline fxaa_pipeline = GetFXAAPipeline(
+        output.GetFormat(), GetActualSwapPostEffect() == SwapPostEffect::kFXAAExtreme);
+    if (!fxaa_pipeline) {
+      return false;
+    }
+    wgpu::BindGroupEntry fxaa_entries[2] = {};
+    fxaa_entries[0].binding = 0;
+    fxaa_entries[0].textureView = fxaa_source_texture_.CreateView();
+    fxaa_entries[1].binding = 1;
+    fxaa_entries[1].sampler = fxaa_sampler_;
+    wgpu::BindGroupDescriptor fxaa_group_descriptor{};
+    fxaa_group_descriptor.layout = fxaa_pipeline.GetBindGroupLayout(0);
+    fxaa_group_descriptor.entryCount = 2;
+    fxaa_group_descriptor.entries = fxaa_entries;
+    draw(output, fxaa_pipeline,
+         provider_->GetDevice().CreateBindGroup(&fxaa_group_descriptor));
+  }
   Submit();
   return true;
 }
@@ -1662,7 +1803,8 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
       [this, &front_buffer](Presenter::GuestOutputRefreshContext& context) -> bool {
         auto& webgpu_context =
             static_cast<WebGPUPresenter::WebGPUGuestOutputRefreshContext&>(context);
-        webgpu_context.SetIs8bpc(true);
+        // As on Vulkan: the PWL gamma ramp and FXAA give more than 8 bits per channel.
+        webgpu_context.SetIs8bpc(!front_buffer.constants[1] && !IsSwapFXAAEnabled());
         return DrawFrontBuffer(front_buffer, webgpu_context.GetTexture());
       });
 }
@@ -1696,6 +1838,15 @@ void WebGPUCommandProcessor::PresentRenderTarget(Presenter& presenter, u32 front
         layout.bytesPerRow = width * 4;
         layout.rowsPerImage = height;
         wgpu::Extent3D size = {width, height, 1};
+        // The guest output is RGB10A2: widen each 8-bit channel (v * 1023 / 255, rounded).
+        for (u32& pixel : present_pixels_) {
+          u32 packed = u32(3) << 30;
+          for (u32 channel = 0; channel < 3; ++channel) {
+            const u32 value = (pixel >> (8 * channel)) & 0xFF;
+            packed |= ((value * 1023 + 127) / 255) << (10 * channel);
+          }
+          pixel = packed;
+        }
         provider_->GetQueue().WriteTexture(&destination, present_pixels_.data(),
                                            size_t(width) * height * 4, &layout, &size);
         return true;

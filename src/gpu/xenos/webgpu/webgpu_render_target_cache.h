@@ -187,6 +187,8 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
   // The transfers of a PerformTransfers call whose sources were dumped.
   std::vector<const Transfer*> transfers_dumped_;
+  // Bit per guest MSAA mode (1x, 2x, 4x) whose first render target was logged.
+  u32 msaa_modes_logged_ = 0;
   /** Keyed on the resource format and sample count. */
   wgpu::BindGroupLayout transfer_bind_group_layout_;
   wgpu::PipelineLayout transfer_pipeline_layout_;

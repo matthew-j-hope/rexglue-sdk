@@ -49,7 +49,9 @@ class WebGPUPresenter final : public Presenter {
 
  public:
   /** The guest output texture format. */
-  static constexpr wgpu::TextureFormat kGuestOutputFormat = wgpu::TextureFormat::RGBA8Unorm;
+  // 10 bits per channel, as the Vulkan and D3D12 presenters: the PWL gamma ramp and FXAA give more
+  // than 8 bits, which the dither paint effect then keeps from banding.
+  static constexpr wgpu::TextureFormat kGuestOutputFormat = wgpu::TextureFormat::RGB10A2Unorm;
 
   /**
    * Hands the refresher the guest output texture of one mailbox slot. The texture can be a copy
@@ -99,7 +101,7 @@ class WebGPUPresenter final : public Presenter {
   };
 
   bool InitializeSurfaceIndependent();
-  wgpu::RenderPipeline GetGuestOutputPipeline(wgpu::TextureFormat format);
+  wgpu::RenderPipeline GetGuestOutputPipeline(wgpu::TextureFormat format, bool dither);
   void CaptureFrame(const wgpu::Texture& texture, u32 width, u32 height,
                     wgpu::CommandEncoder& encoder, wgpu::Buffer& buffer_out, u32& row_pitch_out);
 
@@ -112,8 +114,10 @@ class WebGPUPresenter final : public Presenter {
   wgpu::PipelineLayout guest_output_pipeline_layout_;
   wgpu::Sampler guest_output_sampler_;
   wgpu::Buffer guest_output_constants_;
-  wgpu::RenderPipeline guest_output_pipeline_;
-  wgpu::TextureFormat guest_output_pipeline_format_ = wgpu::TextureFormat::Undefined;
+  // Bilinear, then bilinear with dither.
+  std::array<wgpu::RenderPipeline, 2> guest_output_pipelines_;
+  std::array<wgpu::TextureFormat, 2> guest_output_pipeline_formats_{
+      wgpu::TextureFormat::Undefined, wgpu::TextureFormat::Undefined};
 
   // Paint connection, UI thread.
   gpu::Surface* connected_surface_ = nullptr;
