@@ -102,6 +102,27 @@ class WebGPUProvider final : public GraphicsProvider {
   wgpu::ShaderModule CreateSPIRVModule(const char* label, const u32* code, size_t word_count,
                                        bool allow_non_uniform_derivatives,
                                        u64 cache_key = 0) const;
+  /**
+   * A compute pipeline's bind group layout, cached: GetBindGroupLayout makes a new object every
+   * call (a JS object with emdawnwebgpu). The cache keeps the pipeline alive. Command processor
+   * thread only.
+   */
+  const wgpu::BindGroupLayout& GetBindGroupLayout(const wgpu::ComputePipeline& pipeline,
+                                                  u32 group) const;
+
+  /**
+   * Device::CreateBindGroup with a cache. Groups repeat every frame (the same textures reload
+   * from the same addresses through the same scratch buffers, with constants from
+   * WebGPUCommandProcessor::AllocateStableUniform), and each creation is several JS calls in
+   * the browser. The cache keeps the layout and every resource alive, so their addresses stay
+   * unique, and empties itself when it grows past a bound: use it for long-lived resources
+   * (not texture cache views, which would outlive eviction). Command processor thread only.
+   */
+  wgpu::BindGroup CreateBindGroupCached(const wgpu::BindGroupDescriptor& descriptor) const;
+  /** Cached bind group lookups and creations so far. */
+  u64 GetBindGroupCacheHits() const { return bind_group_cache_hits_; }
+  u64 GetBindGroupCacheMisses() const { return bind_group_cache_misses_; }
+
   /** Number of SPIR-V modules missing from the WGSL cache so far. */
   u64 GetWGSLCacheMissCount() const { return wgsl_cache_misses_.load(); }
 
@@ -120,6 +141,23 @@ class WebGPUProvider final : public GraphicsProvider {
   mutable std::mutex spirv_dump_mutex_;
   mutable std::unordered_map<u64, bool> spirv_dumped_;
   mutable std::atomic<u64> wgsl_cache_misses_{0};
+  struct CachedBindGroupLayout {
+    wgpu::ComputePipeline pipeline;
+    wgpu::BindGroupLayout layout;
+  };
+  mutable std::unordered_map<u64, CachedBindGroupLayout> bind_group_layouts_;
+  struct CachedBindGroup {
+    // Layout, then (binding, buffer, offset, size, texture view, sampler) per entry.
+    std::vector<u64> key;
+    wgpu::BindGroupLayout layout;
+    std::vector<wgpu::Buffer> buffers;
+    std::vector<wgpu::TextureView> texture_views;
+    std::vector<wgpu::Sampler> samplers;
+    wgpu::BindGroup group;
+  };
+  mutable std::unordered_multimap<u64, CachedBindGroup> bind_groups_;
+  mutable u64 bind_group_cache_hits_ = 0;
+  mutable u64 bind_group_cache_misses_ = 0;
 };
 
 }  // namespace rex::gpu::webgpu

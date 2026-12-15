@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <algorithm>
 #include <vector>
 
 #include <fstream>
@@ -321,6 +322,79 @@ std::unique_ptr<Presenter> WebGPUProvider::CreatePresenter(
 
 std::unique_ptr<OverlayDrawer> WebGPUProvider::CreateImmediateDrawer() {
   return WebGPUImmediateDrawer::Create(*this);
+}
+
+const wgpu::BindGroupLayout& WebGPUProvider::GetBindGroupLayout(
+    const wgpu::ComputePipeline& pipeline, u32 group) const {
+  const u64 key = (u64(reinterpret_cast<uintptr_t>(pipeline.Get())) << 4) | group;
+  auto it = bind_group_layouts_.find(key);
+  if (it == bind_group_layouts_.end()) {
+    it = bind_group_layouts_.emplace(key, CachedBindGroupLayout{pipeline,
+                                                                pipeline.GetBindGroupLayout(group)})
+             .first;
+  }
+  return it->second.layout;
+}
+
+wgpu::BindGroup WebGPUProvider::CreateBindGroupCached(
+    const wgpu::BindGroupDescriptor& descriptor) const {
+  constexpr size_t kEntryKeySize = 6;
+  std::array<u64, 1 + kEntryKeySize * 8> key_storage;
+  const size_t key_size = 1 + kEntryKeySize * descriptor.entryCount;
+  bool cacheable = descriptor.entryCount <= 8 && !descriptor.nextInChain;
+  for (size_t i = 0; cacheable && i < descriptor.entryCount; ++i) {
+    cacheable = !descriptor.entries[i].nextInChain;
+  }
+  if (!cacheable) {
+    return device_.CreateBindGroup(&descriptor);
+  }
+  key_storage[0] = u64(reinterpret_cast<uintptr_t>(descriptor.layout.Get()));
+  for (size_t i = 0; i < descriptor.entryCount; ++i) {
+    const wgpu::BindGroupEntry& entry = descriptor.entries[i];
+    u64* entry_key = &key_storage[1 + kEntryKeySize * i];
+    entry_key[0] = entry.binding;
+    entry_key[1] = u64(reinterpret_cast<uintptr_t>(entry.buffer.Get()));
+    entry_key[2] = entry.offset;
+    entry_key[3] = entry.size;
+    entry_key[4] = u64(reinterpret_cast<uintptr_t>(entry.textureView.Get()));
+    entry_key[5] = u64(reinterpret_cast<uintptr_t>(entry.sampler.Get()));
+  }
+  const std::span<const u64> key(key_storage.data(), key_size);
+  const u64 hash = XXH3_64bits(key.data(), key.size_bytes());
+  auto [first, last] = bind_groups_.equal_range(hash);
+  for (auto it = first; it != last; ++it) {
+    if (std::equal(key.begin(), key.end(), it->second.key.begin(), it->second.key.end())) {
+      ++bind_group_cache_hits_;
+      return it->second.group;
+    }
+  }
+  ++bind_group_cache_misses_;
+  wgpu::BindGroup group = device_.CreateBindGroup(&descriptor);
+  if (!group) {
+    return group;
+  }
+  // A bound, not an LRU: emptying now and then keeps dead scratch buffers from piling up.
+  if (bind_groups_.size() >= 16384) {
+    bind_groups_.clear();
+  }
+  CachedBindGroup cached;
+  cached.key.assign(key.begin(), key.end());
+  cached.layout = descriptor.layout;
+  for (size_t i = 0; i < descriptor.entryCount; ++i) {
+    const wgpu::BindGroupEntry& entry = descriptor.entries[i];
+    if (entry.buffer) {
+      cached.buffers.push_back(entry.buffer);
+    }
+    if (entry.textureView) {
+      cached.texture_views.push_back(entry.textureView);
+    }
+    if (entry.sampler) {
+      cached.samplers.push_back(entry.sampler);
+    }
+  }
+  cached.group = group;
+  bind_groups_.emplace(hash, std::move(cached));
+  return group;
 }
 
 bool WebGPUProvider::Wait(const wgpu::Future& future, u64 timeout_ns) const {

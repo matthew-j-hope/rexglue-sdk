@@ -673,10 +673,10 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     entry.offset = start;
     entry.size = range;
     wgpu::BindGroupDescriptor descriptor{};
-    descriptor.layout = pipeline.GetBindGroupLayout(1);
+    descriptor.layout = provider.GetBindGroupLayout(pipeline, 1);
     descriptor.entryCount = 1;
     descriptor.entries = &entry;
-    return device.CreateBindGroup(&descriptor);
+    return provider.CreateBindGroupCached(descriptor);
   };
   wgpu::BindGroup source_base_group, source_mips_group;
   if (level_first == 0) {
@@ -700,10 +700,10 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     entry.buffer = buffer;
     entry.size = host_buffer_size;
     wgpu::BindGroupDescriptor descriptor{};
-    descriptor.layout = for_pipeline.GetBindGroupLayout(group);
+    descriptor.layout = provider.GetBindGroupLayout(for_pipeline, group);
     descriptor.entryCount = 1;
     descriptor.entries = &entry;
-    return device.CreateBindGroup(&descriptor);
+    return provider.CreateBindGroupCached(descriptor);
   };
   auto make_constants_group = [&](const wgpu::ComputePipeline& for_pipeline,
                                   const LoadConstants& constants) -> wgpu::BindGroup {
@@ -712,7 +712,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     std::memcpy(padded.data(), &constants, sizeof(constants));
     wgpu::Buffer buffer;
     u32 offset;
-    if (!command_processor_.AllocateTransientUniform(padded.data(), u32(padded.size()), buffer,
+    if (!command_processor_.AllocateStableUniform(padded.data(), u32(padded.size()), buffer,
                                                      offset)) {
       return nullptr;
     }
@@ -722,10 +722,10 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     entry.offset = offset;
     entry.size = padded.size();
     wgpu::BindGroupDescriptor descriptor{};
-    descriptor.layout = for_pipeline.GetBindGroupLayout(kLoadConstantsGroup);
+    descriptor.layout = provider.GetBindGroupLayout(for_pipeline, kLoadConstantsGroup);
     descriptor.entryCount = 1;
     descriptor.entries = &entry;
-    return device.CreateBindGroup(&descriptor);
+    return provider.CreateBindGroupCached(descriptor);
   };
   auto get_level_size = [&](bool is_base, u32 level, u32& level_width, u32& level_height,
                             u32& level_depth) {
@@ -875,7 +875,7 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
             pitch_bytes, rows, static_cast<u32>(host_format.expand)};
         wgpu::Buffer uniform_buffer;
         u32 uniform_offset;
-        if (!command_processor_.AllocateTransientUniform(region, sizeof(region), uniform_buffer,
+        if (!command_processor_.AllocateStableUniform(region, sizeof(region), uniform_buffer,
                                                          uniform_offset)) {
           return false;
         }
@@ -891,11 +891,11 @@ bool WebGPUTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
         entries[2].offset = uniform_offset;
         entries[2].size = sizeof(region);
         wgpu::BindGroupDescriptor descriptor{};
-        descriptor.layout = pipeline_expand.GetBindGroupLayout(0);
+        descriptor.layout = provider.GetBindGroupLayout(pipeline_expand, 0);
         descriptor.entryCount = 3;
         descriptor.entries = entries;
         expand_dispatches.push_back(
-            {device.CreateBindGroup(&descriptor), {(pitch_bytes / 4 + 63) / 64, rows}});
+            {provider.CreateBindGroupCached(descriptor), {(pitch_bytes / 4 + 63) / 64, rows}});
       }
     }
     copy_source = converted;

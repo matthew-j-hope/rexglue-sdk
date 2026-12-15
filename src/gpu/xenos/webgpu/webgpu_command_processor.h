@@ -83,6 +83,15 @@ class WebGPUCommandProcessor final : public CommandProcessor {
    */
   bool AllocateTransientUniform(const void* data, u32 size, wgpu::Buffer& buffer_out,
                                 u32& offset_out);
+  /**
+   * Like AllocateTransientUniform, for small compute constants that repeat between frames: the
+   * same contents get the same slot of a persistent buffer, so bind groups made with it repeat
+   * too (WebGPUProvider::CreateBindGroupCached). A new slot is written with Queue::WriteBuffer,
+   * ordered before the next submit. Over 256 bytes, or when no slot is safe to reuse yet, this
+   * is AllocateTransientUniform.
+   */
+  bool AllocateStableUniform(const void* data, u32 size, wgpu::Buffer& buffer_out,
+                             u32& offset_out);
   WebGPUSharedMemory& GetSharedMemory() { return *shared_memory_; }
 
  protected:
@@ -232,6 +241,21 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   SPIRVShaderTranslator::SystemConstants system_constants_;
   std::vector<std::unique_ptr<ConstantPage>> constant_pages_;
   size_t constant_page_current_ = 0;
+  // AllocateStableUniform: two buffers used in turn. A full buffer is only reused after a
+  // submit, so no recorded command still reads a slot that gets new contents.
+  // 4096 slots each; a frame uses about 1500 different constants.
+  static constexpr u32 kStableUniformBufferSize = 1 << 20;
+  struct StableUniformBuffer {
+    wgpu::Buffer buffer;
+    std::vector<u8> data;
+    std::unordered_multimap<u64, u32> slots;
+    u32 used = 0;
+    // submit_count_ when it was last written.
+    u64 last_submit = 0;
+  };
+  std::array<StableUniformBuffer, 2> stable_uniforms_;
+  u32 stable_uniform_current_ = 0;
+  u64 submit_count_ = 0;
   /** Bytes last written for each constant buffer, to skip unchanged ones. */
   std::vector<u8> constants_last_[SPIRVShaderTranslator::kConstantBufferCount];
   u32 constants_offsets_[SPIRVShaderTranslator::kConstantBufferCount] = {};
@@ -289,16 +313,25 @@ class WebGPUCommandProcessor final : public CommandProcessor {
     kProfileSwap,
     kProfileCount,
   };
+  // Off: no clock reads (each is a call out to JS in the browser).
   struct ProfileScope {
     ProfileScope(std::array<u64, kProfileCount>& totals, ProfileSection section)
-        : totals_(totals), section_(section), start_(std::chrono::steady_clock::now()) {}
-    ~ProfileScope() {
-      totals_[section_] += u64(std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::steady_clock::now() - start_)
-                                   .count());
+        : totals_(totals), section_(section), enabled_(profile_enabled_) {
+      if (enabled_) {
+        start_ = std::chrono::steady_clock::now();
+      }
     }
+    ~ProfileScope() {
+      if (enabled_) {
+        totals_[section_] += u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - start_)
+                                     .count());
+      }
+    }
+    static inline bool profile_enabled_ = true;
     std::array<u64, kProfileCount>& totals_;
     ProfileSection section_;
+    bool enabled_;
     std::chrono::steady_clock::time_point start_;
   };
   std::array<u64, kProfileCount> profile_us_{};

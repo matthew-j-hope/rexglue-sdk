@@ -26,9 +26,11 @@ class WebGPUProvider;
  * CopyBufferToTexture). Unlike Queue::WriteBuffer, such copies happen in the order they are
  * recorded, between the draws around them.
  *
- * Pages are buffers created mapped; FlushBeforeSubmit unmaps the pages written since the last
- * flush, and must run before the commands that read them are submitted. A flushed page is
- * dropped: WebGPU keeps it alive until the GPU is done with it. One thread only.
+ * Pages are host memory with a buffer each; FlushBeforeSubmit writes the bytes used since the
+ * last flush to the buffers (Queue::WriteBuffer, ordered before the next submit), and must run
+ * before the commands that read them are submitted. The pages are then reused: a later write
+ * to a buffer is ordered after the submits before it. Only the used bytes cross to the GPU
+ * (with emdawnwebgpu, unmapping a buffer created mapped copies all of it). One thread only.
  */
 class WebGPUUploadBufferPool {
  public:
@@ -49,21 +51,22 @@ class WebGPUUploadBufferPool {
   u8* Request(u64 size, u64 alignment, u64 minimum, wgpu::Buffer& buffer_out, u64& offset_out,
               u64& size_out);
 
-  /** Unmaps the pages written since the last flush, before a submit that reads them. */
+  /** Writes the pages used since the last flush, before a submit that reads them. */
   void FlushBeforeSubmit();
 
  private:
   struct Page {
     wgpu::Buffer buffer;
-    u8* mapping = nullptr;
-    u64 size = 0;
+    std::vector<u8> data;
     u64 used = 0;
   };
 
   const WebGPUProvider& provider_;
   u64 page_size_;
-  /** The page being filled; the rest are full and wait for the flush. */
+  /** Pages in use since the last flush; the last one is being filled. */
   std::vector<Page> pages_;
+  /** Flushed pages of page_size_, for reuse. */
+  std::vector<Page> free_pages_;
 };
 
 }  // namespace rex::gpu::webgpu

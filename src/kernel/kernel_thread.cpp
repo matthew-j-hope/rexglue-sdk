@@ -19,6 +19,7 @@
 #include <format>
 #include <vector>
 
+#include <rex/platform.h>
 #include <rex/chrono.h>
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
@@ -454,7 +455,16 @@ X_STATUS KernelThread::Create() {
   }
 
   rex::platform::Thread::CreationParameters params;
+#if REX_PLATFORM_EMSCRIPTEN
+  // In the browser a pthread stack is memory from the heap (about 1 GB above the guest), not
+  // reserved address space: 16 MB each filled it (about 45 threads) until thread creation
+  // failed. Wasm call frames are on the engine's own stack; this one only holds spilled and
+  // address-taken locals. Kinect Party ran through three activities with 512 KB and
+  // -sSTACK_OVERFLOW_CHECK=2; 2 MB is that with a margin.
+  params.stack_size = 2_MiB;
+#else
   params.stack_size = 16_MiB;
+#endif
   params.create_suspended = true;
   host_slot_ = std::make_shared<HostSlot>(registry_->GetHostFence());
   auto thread = rex::platform::Thread::Create(params, [this, slot = host_slot_]() {

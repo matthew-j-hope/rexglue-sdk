@@ -19,6 +19,10 @@
 #define XXH_INLINE_ALL
 #endif
 #include <xxhash.h>
+#if REX_PLATFORM_EMSCRIPTEN
+#include <malloc.h>
+#include <unistd.h>
+#endif
 
 #include <rex/platform.h>
 #if REX_PLATFORM_EMSCRIPTEN
@@ -78,6 +82,7 @@ bool WebGPUCommandProcessor::SetupContext() {
     return false;
   }
   upload_buffer_pool_ = std::make_unique<WebGPUUploadBufferPool>(*provider_);
+  ProfileScope::profile_enabled_ = provider_->GetSettings().profile.Get();
   shared_memory_ = std::make_unique<WebGPUSharedMemory>(*this, physical_memory_, write_watch_);
   if (!shared_memory_->Initialize()) {
     REXGPU_ERROR("WebGPU: failed to initialize the shared memory");
@@ -256,6 +261,7 @@ void WebGPUCommandProcessor::Submit() {
   wgpu::CommandBuffer commands = command_encoder_.Finish();
   command_encoder_ = nullptr;
   provider_->GetQueue().Submit(1, &commands);
+  ++submit_count_;
 }
 
 void WebGPUCommandProcessor::PrepareForWait() {
@@ -897,6 +903,58 @@ bool WebGPUCommandProcessor::AllocateTransientUniform(const void* data, u32 size
   return true;
 }
 
+bool WebGPUCommandProcessor::AllocateStableUniform(const void* data, u32 size,
+                                                   wgpu::Buffer& buffer_out, u32& offset_out) {
+  const u32 slot_size = std::max(
+      UINT32_C(256), u32(provider_->GetLimits().minUniformBufferOffsetAlignment));
+  if (!size || size > slot_size) {
+    return AllocateTransientUniform(data, size, buffer_out, offset_out);
+  }
+  StableUniformBuffer* stable = &stable_uniforms_[stable_uniform_current_];
+  const u64 hash = XXH3_64bits_withSeed(data, size, size);
+  auto [first, last] = stable->slots.equal_range(hash);
+  for (auto it = first; it != last; ++it) {
+    if (!std::memcmp(stable->data.data() + it->second, data, size)) {
+      stable->last_submit = submit_count_;
+      buffer_out = stable->buffer;
+      offset_out = it->second;
+      return true;
+    }
+  }
+  if (stable->buffer && stable->used + slot_size > kStableUniformBufferSize) {
+    StableUniformBuffer& other = stable_uniforms_[stable_uniform_current_ ^ 1];
+    if (other.buffer && other.last_submit == submit_count_) {
+      // Both written for the current submission: nothing may be overwritten yet.
+      return AllocateTransientUniform(data, size, buffer_out, offset_out);
+    }
+    stable_uniform_current_ ^= 1;
+    stable = &other;
+    stable->slots.clear();
+    stable->used = 0;
+  }
+  if (!stable->buffer) {
+    wgpu::BufferDescriptor descriptor{};
+    descriptor.label = "xe_stable_uniforms";
+    descriptor.size = kStableUniformBufferSize;
+    descriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+    stable->buffer = provider_->GetDevice().CreateBuffer(&descriptor);
+    if (!stable->buffer) {
+      return AllocateTransientUniform(data, size, buffer_out, offset_out);
+    }
+    stable->data.resize(kStableUniformBufferSize);
+  }
+  const u32 offset = stable->used;
+  stable->used += slot_size;
+  std::memcpy(stable->data.data() + offset, data, size);
+  provider_->GetQueue().WriteBuffer(stable->buffer, offset, stable->data.data() + offset,
+                                    rex::RoundUpPow2(size, UINT32_C(4)));
+  stable->slots.emplace(hash, offset);
+  stable->last_submit = submit_count_;
+  buffer_out = stable->buffer;
+  offset_out = offset;
+  return true;
+}
+
 bool WebGPUCommandProcessor::UpdateConstants(
     const Shader& vertex_shader, const Shader* pixel_shader, wgpu::BindGroup& bind_group_out,
     u32 (&offsets_out)[SPIRVShaderTranslator::kConstantBufferCount]) {
@@ -1481,13 +1539,29 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
     const auto now = std::chrono::steady_clock::now();
     const u64 wall_us = u64(
         std::chrono::duration_cast<std::chrono::microseconds>(now - profile_start_).count());
-    REXGPU_INFO(
+    if (!ProfileScope::profile_enabled_) {
+      REXGPU_INFO("WebGPU: 600 swaps in {} ms (gpu.webgpu.profile for the sections)",
+                  wall_us / 1000);
+    } else {
+      REXGPU_INFO(
         "WebGPU profile, ms per swap over {} ms: draw {:.2f} (textures {:.2f}, render targets "
         "{:.2f}, readback {:.2f}), copy {:.2f}, submit {:.2f}, swap {:.2f}",
         wall_us / 1000, profile_us_[kProfileDraw] / 600000.0,
         profile_us_[kProfileTextures] / 600000.0, profile_us_[kProfileRenderTargets] / 600000.0,
         profile_us_[kProfileReadback] / 600000.0, profile_us_[kProfileCopy] / 600000.0,
         profile_us_[kProfileSubmit] / 600000.0, profile_us_[kProfileSwap] / 600000.0);
+    }
+    REXGPU_INFO("WebGPU: bind groups {} from the cache, {} created",
+                provider_->GetBindGroupCacheHits(), provider_->GetBindGroupCacheMisses());
+#if REX_PLATFORM_EMSCRIPTEN
+    {
+      // The host heap is what is left of the 4 GB above the guest (GLOBAL_BASE).
+      const struct mallinfo info = mallinfo();
+      REXGPU_INFO("WebGPU: host heap {} MB in use, {} MB free in the heap, top {} MB",
+                  u64(info.uordblks) >> 20, u64(info.fordblks) >> 20,
+                  (u64(reinterpret_cast<uintptr_t>(sbrk(0))) - 0xC0000000u) >> 20);
+    }
+#endif
     profile_us_.fill(0);
     profile_start_ = now;
   }

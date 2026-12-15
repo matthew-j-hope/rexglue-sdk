@@ -347,7 +347,7 @@ bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
       ++resolve_copy_skipped_count_;
     } else {
       ++resolve_copy_count_;
-      const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+      const WebGPUProvider& provider = command_processor_.GetProvider();
       const u64 alignment = command_processor_.GetProvider().GetLimits().minStorageBufferOffsetAlignment;
       const u64 dest_end = u64(resolve_info.copy_dest_extent_start) +
                            resolve_info.copy_dest_extent_length;
@@ -358,7 +358,7 @@ bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
       copy_constants.dest_base -= static_cast<u32>(binding_offset);
       wgpu::Buffer constants_buffer;
       u32 constants_offset;
-      if (command_processor_.AllocateTransientUniform(&copy_constants, sizeof(copy_constants),
+      if (command_processor_.AllocateStableUniform(&copy_constants, sizeof(copy_constants),
                                                       constants_buffer, constants_offset)) {
         wgpu::BindGroupEntry edram_entry{};
         edram_entry.binding = 0;
@@ -377,10 +377,10 @@ bool WebGPURenderTargetCache::Resolve(WebGPUSharedMemory& shared_memory,
         wgpu::BindGroup groups[3];
         for (u32 i = 0; i < 3; ++i) {
           wgpu::BindGroupDescriptor group_descriptor{};
-          group_descriptor.layout = pipeline.GetBindGroupLayout(i);
+          group_descriptor.layout = provider.GetBindGroupLayout(pipeline, i);
           group_descriptor.entryCount = 1;
           group_descriptor.entries = entries[i];
-          groups[i] = device.CreateBindGroup(&group_descriptor);
+          groups[i] = provider.CreateBindGroupCached(group_descriptor);
         }
         wgpu::ComputePassEncoder pass = command_processor_.GetCommandEncoder().BeginComputePass();
         pass.SetPipeline(pipeline);
@@ -871,7 +871,7 @@ bool WebGPURenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
 bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rectangles,
                                              size_t rectangle_count, u32 dump_base,
                                              u32 dump_row_length_used, u32 dump_pitch) {
-  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  const WebGPUProvider& provider = command_processor_.GetProvider();
   wgpu::ComputePassEncoder pass;
   bool all_dumped = true;
   for (size_t rectangle_index = 0; rectangle_index < rectangle_count; ++rectangle_index) {
@@ -887,7 +887,7 @@ bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rec
     edram_entry.binding = 0;
     edram_entry.buffer = edram_buffer_;
     wgpu::BindGroupDescriptor edram_group_descriptor{};
-    edram_group_descriptor.layout = pipeline.GetBindGroupLayout(0);
+    edram_group_descriptor.layout = provider.GetBindGroupLayout(pipeline, 0);
     edram_group_descriptor.entryCount = 1;
     edram_group_descriptor.entries = &edram_entry;
     wgpu::BindGroupEntry source_entries[2] = {};
@@ -898,11 +898,11 @@ bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rec
       source_entries[1].textureView = render_target.GetStencilSampleView();
     }
     wgpu::BindGroupDescriptor source_group_descriptor{};
-    source_group_descriptor.layout = pipeline.GetBindGroupLayout(1);
+    source_group_descriptor.layout = provider.GetBindGroupLayout(pipeline, 1);
     source_group_descriptor.entryCount = key.is_depth ? 2 : 1;
     source_group_descriptor.entries = source_entries;
-    wgpu::BindGroup edram_group = device.CreateBindGroup(&edram_group_descriptor);
-    wgpu::BindGroup source_group = device.CreateBindGroup(&source_group_descriptor);
+    wgpu::BindGroup edram_group = provider.CreateBindGroupCached(edram_group_descriptor);
+    wgpu::BindGroup source_group = provider.CreateBindGroupCached(source_group_descriptor);
 
     const u32 pitches = (dump_pitch & ((1u << xenos::kEDRAMPitchTilesBits) - 1)) |
                         (key.GetPitchTiles() << xenos::kEDRAMPitchTilesBits);
@@ -918,7 +918,7 @@ bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rec
           0, 0};
       wgpu::Buffer constants_buffer;
       u32 constants_offset;
-      if (!command_processor_.AllocateTransientUniform(constants, sizeof(constants),
+      if (!command_processor_.AllocateStableUniform(constants, sizeof(constants),
                                                        constants_buffer, constants_offset)) {
         all_dumped = false;
         continue;
@@ -929,10 +929,10 @@ bool WebGPURenderTargetCache::DumpRectangles(const ResolveCopyDumpRectangle* rec
       constants_entry.offset = constants_offset;
       constants_entry.size = sizeof(constants);
       wgpu::BindGroupDescriptor constants_group_descriptor{};
-      constants_group_descriptor.layout = pipeline.GetBindGroupLayout(2);
+      constants_group_descriptor.layout = provider.GetBindGroupLayout(pipeline, 2);
       constants_group_descriptor.entryCount = 1;
       constants_group_descriptor.entries = &constants_entry;
-      wgpu::BindGroup constants_group = device.CreateBindGroup(&constants_group_descriptor);
+      wgpu::BindGroup constants_group = provider.CreateBindGroupCached(constants_group_descriptor);
       if (!pass) {
         pass = command_processor_.GetCommandEncoder().BeginComputePass();
       }
@@ -978,7 +978,7 @@ void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
     transfer_skipped_count_ += transfers.size();
     return;
   }
-  const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
+  const WebGPUProvider& provider = command_processor_.GetProvider();
   const wgpu::Texture& texture = dest.GetTexture();
   const u32 width = texture.GetWidth(), height = texture.GetHeight();
   for (const Transfer& transfer : transfers) {
@@ -1010,7 +1010,7 @@ void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
     const u32 constants[4] = {dest_key.GetPitchTiles(), dest_key.base_tiles, 0, 0};
     wgpu::Buffer constants_buffer;
     u32 constants_offset;
-    if (!command_processor_.AllocateTransientUniform(constants, sizeof(constants),
+    if (!command_processor_.AllocateStableUniform(constants, sizeof(constants),
                                                      constants_buffer, constants_offset)) {
       ++transfer_skipped_count_;
       continue;
@@ -1026,7 +1026,7 @@ void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
     group_descriptor.layout = transfer_bind_group_layout_;
     group_descriptor.entryCount = 2;
     group_descriptor.entries = entries;
-    wgpu::BindGroup group = device.CreateBindGroup(&group_descriptor);
+    wgpu::BindGroup group = provider.CreateBindGroupCached(group_descriptor);
 
     wgpu::RenderPassColorAttachment color_attachment{};
     wgpu::RenderPassDepthStencilAttachment depth_attachment{};

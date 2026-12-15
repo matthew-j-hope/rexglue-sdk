@@ -13,6 +13,7 @@
 
 #include <string>
 
+#include <rex/platform.h>
 #include <rex/setting.h>
 #include <rex/types.h>
 
@@ -37,6 +38,10 @@ class WebGPUSettings : public SettingOwner {
               "leave the rest for a later one (at most 2 frames late, and all before the command "
               "processor idles) instead of waiting for the GPU. The guest may see memexport "
               "results a frame late",
+              kInitOnly);
+  REX_SETTING(bool, profile, !REX_PLATFORM_EMSCRIPTEN,
+              "Time the command processor's work by section and log it every 600 swaps (each "
+              "clock read is a call out to JS in the browser, about 5% of the thread there)",
               kInitOnly);
   REX_SETTING(bool, web_canvas, true,
               "Browser: present each frame through a WebGPU canvas and hand it to the page as an "

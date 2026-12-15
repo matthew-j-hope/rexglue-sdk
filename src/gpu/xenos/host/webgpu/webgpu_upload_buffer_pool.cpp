@@ -32,35 +32,35 @@ u8* WebGPUUploadBufferPool::Request(u64 size, u64 alignment, u64 minimum, wgpu::
   u64 offset = 0;
   if (page) {
     offset = (page->used + alignment - 1) & ~(alignment - 1);
-    if (offset + minimum > page->size) {
+    if (offset + minimum > page->data.size()) {
       page = nullptr;
     }
   }
   if (!page) {
     // A request larger than a page gets a page of its own size.
     const u64 new_size = std::max(page_size_, (size + 255) & ~u64(255));
-    wgpu::BufferDescriptor descriptor{};
-    descriptor.label = "upload";
-    descriptor.size = new_size;
-    descriptor.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::MapWrite;
-    descriptor.mappedAtCreation = true;
-    Page new_page;
-    new_page.buffer = provider_.GetDevice().CreateBuffer(&descriptor);
-    if (!new_page.buffer) {
-      REXGPU_ERROR("WebGPU: failed to create a {} KB upload buffer", new_size >> 10);
-      return nullptr;
+    if (new_size == page_size_ && !free_pages_.empty()) {
+      pages_.push_back(std::move(free_pages_.back()));
+      free_pages_.pop_back();
+    } else {
+      wgpu::BufferDescriptor descriptor{};
+      descriptor.label = "upload";
+      descriptor.size = new_size;
+      descriptor.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+      Page new_page;
+      new_page.buffer = provider_.GetDevice().CreateBuffer(&descriptor);
+      if (!new_page.buffer) {
+        REXGPU_ERROR("WebGPU: failed to create a {} KB upload buffer", new_size >> 10);
+        return nullptr;
+      }
+      new_page.data.resize(new_size);
+      pages_.push_back(std::move(new_page));
     }
-    new_page.mapping = static_cast<u8*>(new_page.buffer.GetMappedRange(0, new_size));
-    if (!new_page.mapping) {
-      REXGPU_ERROR("WebGPU: failed to map a {} KB upload buffer", new_size >> 10);
-      return nullptr;
-    }
-    new_page.size = new_size;
-    pages_.push_back(std::move(new_page));
     page = &pages_.back();
+    page->used = 0;
     offset = 0;
   }
-  size_out = std::min(size, page->size - offset);
+  size_out = std::min(size, page->data.size() - offset);
   // Keep partial results a multiple of the alignment, so the next part stays aligned too.
   if (size_out < size) {
     size_out &= ~(alignment - 1);
@@ -68,12 +68,25 @@ u8* WebGPUUploadBufferPool::Request(u64 size, u64 alignment, u64 minimum, wgpu::
   page->used = offset + size_out;
   buffer_out = page->buffer;
   offset_out = offset;
-  return page->mapping + offset;
+  return page->data.data() + offset;
 }
 
 void WebGPUUploadBufferPool::FlushBeforeSubmit() {
+  if (pages_.empty()) {
+    return;
+  }
+  const wgpu::Queue& queue = provider_.GetQueue();
   for (Page& page : pages_) {
-    page.buffer.Unmap();
+    const u64 used = (page.used + 3) & ~u64(3);
+    if (used) {
+      queue.WriteBuffer(page.buffer, 0, page.data.data(), used);
+    }
+    page.used = 0;
+    // Oversized pages are dropped; WebGPU keeps the buffer until the GPU is done with it. Few
+    // are kept: the host memory is the browser's scarce heap (a submit rarely uses two).
+    if (page.data.size() == page_size_ && free_pages_.size() < 2) {
+      free_pages_.push_back(std::move(page));
+    }
   }
   pages_.clear();
 }
