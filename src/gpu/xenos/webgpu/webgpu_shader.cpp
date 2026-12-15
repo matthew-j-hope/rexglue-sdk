@@ -38,7 +38,7 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
   // result there is as undefined on the host as on the guest.
   // The WGSL cache key: what was translated, not the SPIR-V bytes (see CreateSPIRVModule). Bump
   // kTranslationVersion when the translator's output changes, so stale cache entries miss.
-  static constexpr u64 kTranslationVersion = 1;
+  static constexpr u64 kTranslationVersion = 2;
   const u64 key_data[] = {kTranslationVersion, GetShader().GetUcodeDataHash(),
                           u64(GetShader().GetType()), GetModification()};
   const u64 cache_key = XXH3_64bits(key_data, sizeof(key_data)) | 1;

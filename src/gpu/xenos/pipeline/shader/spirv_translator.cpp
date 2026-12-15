@@ -105,6 +105,7 @@ void SPIRVShaderTranslator::Reset() {
 
   sampler_bindings_.clear();
   texture_bindings_.clear();
+  texture_state_spec_constants_.fill(spv::NoResult);
 
   main_interface_.clear();
   var_main_registers_ = spv::NoResult;

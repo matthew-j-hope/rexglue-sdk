@@ -393,7 +393,26 @@ class SPIRVShaderTranslator : public ShaderTranslator {
      * of the same pipeline cannot see a writable storage buffer.
      */
     bool fragment_memexport_separate_binding = false;
+
+    /**
+     * Each fetch constant's texture signs and host swizzle come from a specialization constant
+     * (TextureStateSpecId) instead of the system constants, so the pipeline supplies them and
+     * the backend compiler drops the selection between the cases. For WebGPU, whose compilers
+     * (FXC above all) take seconds over the run-time selection in large shaders.
+     */
+    bool texture_state_spec_constants = false;
   };
+
+  /** Specialization constant ID of a fetch constant's texture state (see TextureStateValue). */
+  static constexpr u32 kTextureStateSpecIdBase = 100;
+  static constexpr u32 TextureStateSpecId(u32 fetch_constant) {
+    return kTextureStateSpecIdBase + fetch_constant;
+  }
+  /** Bit offset of the host swizzle (12 bits) in the texture state; the signs are bits 0:7. */
+  static constexpr u32 kTextureStateSwizzleShift = 8;
+  static constexpr u32 TextureStateValue(u8 swizzled_signs, u32 host_swizzle) {
+    return u32(swizzled_signs) | (host_swizzle << kTextureStateSwizzleShift);
+  }
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
                         bool native_2x_msaa_no_attachments, bool edram_fragment_shader_interlock,
@@ -1152,6 +1171,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
    * maxPerStageDescriptorSampledImages.
    */
   std::vector<TextureBinding> texture_bindings_;
+  /** Per fetch constant, with texture_state_spec_constants; created with its first binding. */
+  std::array<spv::Id, 32> texture_state_spec_constants_;
+  spv::Id GetTextureStateSpecConstant(u32 fetch_constant);
   std::vector<SamplerBinding> sampler_bindings_;
 
   /** int for VS as VS, uint3 for VS as compute (kMemExportCompute). */

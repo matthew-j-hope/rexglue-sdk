@@ -32,6 +32,11 @@ class WebGPUSettings : public SettingOwner {
               "default: with D3D12's FXC (about 10 s per pipeline here) the skipped draws leave the "
               "title's Kinect start-up waiting forever",
               kInitOnly);
+  REX_SETTING(bool, web_canvas, true,
+              "Browser: present each frame through a WebGPU canvas and hand it to the page as an "
+              "ImageBitmap (no copy through the CPU). Off: read the frame back into wasm memory "
+              "(rex_webgpu_frame)",
+              kInitOnly);
   REX_SETTING(bool, use_dxc, false,
               "Compile D3D12 shaders with DXC, which needs dxcompiler.dll and dxil.dll next to the "
               "executable; FXC otherwise",

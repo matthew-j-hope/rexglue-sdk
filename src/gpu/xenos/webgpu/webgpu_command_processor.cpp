@@ -1218,6 +1218,94 @@ std::vector<u8> web_frame_pixels[2];
 }  // namespace
 #endif
 
+#if REX_PLATFORM_EMSCRIPTEN
+// The canvas belongs to the command processor's worker; emdawnwebgpu finds it by its selector in
+// specialHTMLTargets.
+EM_JS(int, rex_webgpu_canvas_create, (), {
+  if (typeof OffscreenCanvas === "undefined" || typeof postMessage !== "function") {
+    return 0;
+  }
+  var canvas = new OffscreenCanvas(1, 1);
+  specialHTMLTargets["#rex-webgpu-screen"] = canvas;
+  globalThis.rexWebGPUScreen = canvas;
+  return 1;
+});
+// The bitmap is transferred, not copied; the canvas gets a new drawing buffer for the next frame.
+EM_JS(void, rex_webgpu_canvas_post, (unsigned sequence), {
+  var bitmap = globalThis.rexWebGPUScreen.transferToImageBitmap();
+  postMessage({rexWebGPUFrame : bitmap, sequence : sequence}, [bitmap]);
+});
+#endif
+
+bool WebGPUCommandProcessor::PresentToWebCanvas(u32 frontbuffer_width, u32 frontbuffer_height) {
+#if REX_PLATFORM_EMSCRIPTEN
+  if (web_canvas_failed_ || !provider_->GetSettings().web_canvas.Get()) {
+    return false;
+  }
+  FrontBuffer front_buffer;
+  if (!GetFrontBuffer(front_buffer)) {
+    return true;
+  }
+  const u32 width = frontbuffer_width ? std::min(frontbuffer_width, front_buffer.width)
+                                      : front_buffer.width;
+  const u32 height = frontbuffer_height ? std::min(frontbuffer_height, front_buffer.height)
+                                        : front_buffer.height;
+  if (!width || !height) {
+    return true;
+  }
+  // BGRA8 is what Chrome prefers on desktop; both are valid for a WebGPU canvas.
+  constexpr wgpu::TextureFormat kFormat = wgpu::TextureFormat::BGRA8Unorm;
+  if (!web_surface_) {
+    if (!rex_webgpu_canvas_create()) {
+      REXGPU_WARN("WebGPU: no OffscreenCanvas in this worker, frames are read back instead");
+      web_canvas_failed_ = true;
+      return false;
+    }
+    wgpu::EmscriptenSurfaceSourceCanvasHTMLSelector source{};
+    source.selector = "#rex-webgpu-screen";
+    wgpu::SurfaceDescriptor descriptor{};
+    descriptor.nextInChain = &source;
+    web_surface_ = provider_->GetInstance().CreateSurface(&descriptor);
+    if (!web_surface_) {
+      REXGPU_WARN("WebGPU: the canvas surface was not created, frames are read back instead");
+      web_canvas_failed_ = true;
+      return false;
+    }
+    web_surface_width_ = 0;
+  }
+  if (web_surface_width_ != width || web_surface_height_ != height) {
+    wgpu::SurfaceConfiguration configuration{};
+    configuration.device = provider_->GetDevice();
+    configuration.format = kFormat;
+    configuration.usage = wgpu::TextureUsage::RenderAttachment;
+    configuration.alphaMode = wgpu::CompositeAlphaMode::Opaque;
+    configuration.width = width;
+    configuration.height = height;
+    configuration.presentMode = wgpu::PresentMode::Fifo;
+    web_surface_.Configure(&configuration);
+    web_surface_width_ = width;
+    web_surface_height_ = height;
+  }
+  wgpu::SurfaceTexture surface_texture;
+  web_surface_.GetCurrentTexture(&surface_texture);
+  if (!surface_texture.texture ||
+      (surface_texture.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal &&
+       surface_texture.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal)) {
+    return true;
+  }
+  if (!DrawFrontBuffer(front_buffer, surface_texture.texture)) {
+    return true;
+  }
+  Submit();
+  rex_webgpu_canvas_post(++web_frame_sequence_);
+  return true;
+#else
+  (void)frontbuffer_width;
+  (void)frontbuffer_height;
+  return false;
+#endif
+}
+
 void WebGPUCommandProcessor::ReadBackFrontBuffer(u32 frontbuffer_width, u32 frontbuffer_height) {
 #if REX_PLATFORM_EMSCRIPTEN
   FrontBuffer front_buffer;
@@ -1403,7 +1491,9 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   if (!presenter) {
 #if REX_PLATFORM_EMSCRIPTEN
     frame_resolves_.clear();
-    ReadBackFrontBuffer(frontbuffer_width, frontbuffer_height);
+    if (!PresentToWebCanvas(frontbuffer_width, frontbuffer_height)) {
+      ReadBackFrontBuffer(frontbuffer_width, frontbuffer_height);
+    }
 #endif
     return;
   }

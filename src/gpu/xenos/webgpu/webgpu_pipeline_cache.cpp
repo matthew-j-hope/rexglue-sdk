@@ -29,6 +29,7 @@
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
 #include "gpu/xenos/shared_memory.h"
 #include "gpu/xenos/webgpu/webgpu_command_processor.h"
+#include "gpu/xenos/webgpu/webgpu_texture_cache.h"
 #include "gpu/xenos/xenos_settings.h"
 
 namespace rex::gpu::webgpu {
@@ -58,6 +59,9 @@ bool WebGPUPipelineCache::Initialize() {
   // Fragment memexport goes to a second binding; vertex memexport runs as a compute shader.
   features.fragment_stores_and_atomics = true;
   features.fragment_memexport_separate_binding = true;
+  // Texture signs and swizzles are pipeline constants: FXC took up to 28 s for a pipeline that
+  // selected them at run time.
+  features.texture_state_spec_constants = true;
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
       features, /*native_2x_msaa_with_attachments=*/false,
       /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false);
@@ -687,6 +691,12 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
     }
   }
 
+  GetTextureStates(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()),
+                   key.texture_states);
+  if (pixel_shader) {
+    GetTextureStates(static_cast<const WebGPUShader*>(&pixel_shader->GetShader()),
+                     key.texture_states);
+  }
   last_pipeline_pending_ = false;
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
@@ -756,9 +766,46 @@ bool WebGPUPipelineCache::IsPixelMemExport(
   return pixel_shader && pixel_shader->GetShader().GetMemExportEMWritten();
 }
 
+void WebGPUPipelineCache::GetTextureStates(const WebGPUShader* shader, u32* states) const {
+  const TextureCache& texture_cache = command_processor_.GetWebGPUTextureCache();
+  for (const SPIRVShader::TranslatedTextureBinding& binding :
+       shader->GetTextureBindingsAfterTranslation()) {
+    const u32 fetch_constant = binding.fetch_constant & 31;
+    states[fetch_constant] = SPIRVShaderTranslator::TextureStateValue(
+        texture_cache.GetActiveTextureSwizzledSigns(fetch_constant),
+        texture_cache.GetActiveTextureHostSwizzle(fetch_constant));
+  }
+}
+
+void WebGPUPipelineCache::MakeTextureStateConstants(const WebGPUShader* shader, const u32* states,
+                                                    std::vector<std::string>& names,
+                                                    std::vector<wgpu::ConstantEntry>& entries) {
+  u32 fetch_constants = 0;
+  for (const SPIRVShader::TranslatedTextureBinding& binding :
+       shader->GetTextureBindingsAfterTranslation()) {
+    fetch_constants |= UINT32_C(1) << (binding.fetch_constant & 31);
+  }
+  names.clear();
+  entries.clear();
+  // Reserved up front: the entries point into the strings.
+  names.reserve(32);
+  u32 fetch_constant;
+  while (rex::bit_scan_forward(fetch_constants, &fetch_constant)) {
+    fetch_constants &= ~(UINT32_C(1) << fetch_constant);
+    names.push_back(std::to_string(SPIRVShaderTranslator::TextureStateSpecId(fetch_constant)));
+    wgpu::ConstantEntry& entry = entries.emplace_back();
+    entry.key = wgpu::StringView(names.back().data(), names.back().size());
+    entry.value = static_cast<double>(states[fetch_constant]);
+  }
+}
+
 wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
     WebGPUShader::WebGPUTranslation* vertex_shader, const TextureLayout*& vertex_textures_out) {
-  auto it = compute_pipelines_.find(vertex_shader);
+  const WebGPUShader* vertex_webgpu_shader =
+      static_cast<const WebGPUShader*>(&vertex_shader->GetShader());
+  std::pair<const void*, std::vector<u32>> compute_key(vertex_shader, std::vector<u32>(32, 0));
+  GetTextureStates(vertex_webgpu_shader, compute_key.second.data());
+  auto it = compute_pipelines_.find(compute_key);
   if (it != compute_pipelines_.end()) {
     vertex_textures_out = it->second.second;
     return it->second.first;
@@ -779,6 +826,12 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
   descriptor.layout = device.CreatePipelineLayout(&layout_descriptor);
   descriptor.compute.module = vertex_shader->GetShaderModule();
   descriptor.compute.entryPoint = "main";
+  std::vector<std::string> constant_names;
+  std::vector<wgpu::ConstantEntry> constants;
+  MakeTextureStateConstants(vertex_webgpu_shader, compute_key.second.data(), constant_names,
+                            constants);
+  descriptor.compute.constantCount = constants.size();
+  descriptor.compute.constants = constants.data();
   device.PushErrorScope(wgpu::ErrorFilter::Validation);
   wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
   std::string error;
@@ -796,7 +849,7 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
                  vertex_shader->GetShader().GetUcodeDataHash(), error);
     pipeline = nullptr;
   }
-  compute_pipelines_.emplace(vertex_shader, std::make_pair(pipeline, vertex_textures));
+  compute_pipelines_.emplace(std::move(compute_key), std::make_pair(pipeline, vertex_textures));
   vertex_textures_out = vertex_textures;
   return pipeline;
 }
@@ -810,6 +863,12 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
   descriptor.layout = layout;
   descriptor.vertex.module = vertex_shader->GetShaderModule();
   descriptor.vertex.entryPoint = "main";
+  std::vector<std::string> vertex_constant_names, pixel_constant_names;
+  std::vector<wgpu::ConstantEntry> vertex_constants, pixel_constants;
+  MakeTextureStateConstants(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()),
+                            key.texture_states, vertex_constant_names, vertex_constants);
+  descriptor.vertex.constantCount = vertex_constants.size();
+  descriptor.vertex.constants = vertex_constants.data();
 
   descriptor.primitive.topology = key.topology;
   descriptor.primitive.stripIndexFormat = key.strip_index_format;
@@ -858,6 +917,10 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
   wgpu::FragmentState fragment{};
   if (pixel_shader) {
     fragment.module = pixel_shader->GetShaderModule();
+    MakeTextureStateConstants(static_cast<const WebGPUShader*>(&pixel_shader->GetShader()),
+                              key.texture_states, pixel_constant_names, pixel_constants);
+    fragment.constantCount = pixel_constants.size();
+    fragment.constants = pixel_constants.data();
   } else {
     fragment.module = empty_fragment_shader_;
   }
@@ -895,19 +958,33 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
     return nullptr;
   }
   const wgpu::Device& error_device = device;
+  // Internal errors too: a backend compiler failure (FXC) is one, and binding the invalid
+  // pipeline would invalidate the whole command buffer.
+  error_device.PushErrorScope(wgpu::ErrorFilter::Internal);
   error_device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  const auto started = std::chrono::steady_clock::now();
   wgpu::RenderPipeline pipeline = device.CreateRenderPipeline(&descriptor);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - started)
+                      .count();
+  if (ms >= 1000) {
+    REXGPU_INFO("WebGPU: render pipeline for shaders {:016X}/{:016X} took {} ms",
+                vertex_shader->GetShader().GetUcodeDataHash(),
+                pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0, ms);
+  }
   std::string error;
   const wgpu::Instance& instance = command_processor_.GetProvider().GetInstance();
-  instance.WaitAny(error_device.PopErrorScope(
-                       wgpu::CallbackMode::WaitAnyOnly,
-                       [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
-                                wgpu::StringView message) {
-                         if (type != wgpu::ErrorType::NoError) {
-                           error.assign(message.data, message.length);
-                         }
-                       }),
-                   UINT64_MAX);
+  for (int scope = 0; scope < 2; ++scope) {
+    instance.WaitAny(error_device.PopErrorScope(
+                         wgpu::CallbackMode::WaitAnyOnly,
+                         [&error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                  wgpu::StringView message) {
+                           if (type != wgpu::ErrorType::NoError && error.empty()) {
+                             error.assign(message.data, message.length);
+                           }
+                         }),
+                     UINT64_MAX);
+  }
   if (!error.empty()) {
     if (pipelines_failed_ < 16) {
       REXGPU_WARN("WebGPU: render pipeline for shaders {:016X}/{:016X} rejected: {}",

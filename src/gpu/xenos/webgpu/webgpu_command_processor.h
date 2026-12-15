@@ -20,6 +20,8 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include <rex/platform.h>
+
 #include <rex/string/text.h>
 
 #include "gpu/xenos/command_processor.h"
@@ -63,6 +65,8 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   void InvalidateGPUMemory() override;
 
   const WebGPUProvider& GetProvider() const { return *provider_; }
+  /** Texture state (signs, swizzle) of the textures of the latest draw. */
+  const WebGPUTextureCache& GetWebGPUTextureCache() const { return *texture_cache_; }
   WebGPUUploadBufferPool& GetUploadBufferPool() { return *upload_buffer_pool_; }
   /**
    * Returns the open command encoder for commands outside render passes, opening one if
@@ -163,6 +167,19 @@ class WebGPUCommandProcessor final : public CommandProcessor {
    * back into wasm memory for the page (rex_webgpu_frame), which shows it on a canvas.
    */
   void ReadBackFrontBuffer(u32 frontbuffer_width, u32 frontbuffer_height);
+  /**
+   * Browser output, with no presenter: draws the front buffer into a WebGPU canvas
+   * (OffscreenCanvas of this worker) and posts it to the page as an ImageBitmap
+   * ({rexWebGPUFrame, sequence}). False if the canvas cannot be used (then read back instead).
+   */
+  bool PresentToWebCanvas(u32 frontbuffer_width, u32 frontbuffer_height);
+#if REX_PLATFORM_EMSCRIPTEN
+  wgpu::Surface web_surface_;
+  u32 web_surface_width_ = 0;
+  u32 web_surface_height_ = 0;
+  u32 web_frame_sequence_ = 0;
+  bool web_canvas_failed_ = false;
+#endif
   wgpu::Texture readback_frame_texture_;
   wgpu::Buffer readback_frame_buffer_;
   /** Debugging: reads back the top left of a color render target, converted to RGBA8. */

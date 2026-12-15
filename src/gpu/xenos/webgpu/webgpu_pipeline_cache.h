@@ -159,7 +159,16 @@ class WebGPUPipelineCache {
       u32 write_mask;
     } targets[xenos::kMaxColorRenderTargets];
     u32 padding;
+    /** Specialization of each fetch constant the shaders sample (TextureStateValue), else 0. */
+    u32 texture_states[32];
   };
+
+  /** Writes the active texture state of each fetch constant a shader samples into states. */
+  void GetTextureStates(const WebGPUShader* shader, u32* states) const;
+  /** Pipeline constants for a shader's texture states; names keeps their key strings. */
+  static void MakeTextureStateConstants(const WebGPUShader* shader, const u32* states,
+                                        std::vector<std::string>& names,
+                                        std::vector<wgpu::ConstantEntry>& entries);
 
   const TextureLayout* GetTextureLayout(const WebGPUShader* shader, bool is_pixel);
   wgpu::PipelineLayout GetPipelineLayout(const TextureLayout* vertex_textures,
@@ -189,7 +198,9 @@ class WebGPUPipelineCache {
   std::map<std::vector<u32>, std::unique_ptr<TextureLayout>> texture_layouts_;
   std::map<std::tuple<const TextureLayout*, const TextureLayout*, bool>, wgpu::PipelineLayout>
       pipeline_layouts_;
-  std::unordered_map<const void*, std::pair<wgpu::ComputePipeline, const TextureLayout*>>
+  /** Key: the vertex translation and its texture states. */
+  std::map<std::pair<const void*, std::vector<u32>>,
+           std::pair<wgpu::ComputePipeline, const TextureLayout*>>
       compute_pipelines_;
   struct PipelineKeyHasher {
     size_t operator()(const PipelineKey& key) const;

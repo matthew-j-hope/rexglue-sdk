@@ -1159,17 +1159,24 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
         }
       }
 
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTextureSwizzledSigns));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(static_cast<int>(fetch_constant_index >> 4)));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(static_cast<int>((fetch_constant_index >> 2) & 3)));
-      spv::Id swizzled_signs_word = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
-      u32 swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      spv::Id swizzled_signs_word;
+      u32 swizzled_signs_word_offset;
+      if (features_.texture_state_spec_constants) {
+        swizzled_signs_word = GetTextureStateSpecConstant(fetch_constant_index);
+        swizzled_signs_word_offset = 0;
+      } else {
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTextureSwizzledSigns));
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(static_cast<int>(fetch_constant_index >> 4)));
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(static_cast<int>((fetch_constant_index >> 2) & 3)));
+        swizzled_signs_word = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      }
 
       spv::Builder::TextureParameters texture_parameters = {};
 
@@ -1836,17 +1843,24 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
         }
 
         if (!features_.image_view_format_swizzle) {
-          id_vector_temp_.clear();
-          id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTextureSwizzles));
-          id_vector_temp_.push_back(
-              builder_->makeIntConstant(static_cast<int>(fetch_constant_index >> 3)));
-          id_vector_temp_.push_back(
-              builder_->makeIntConstant(static_cast<int>((fetch_constant_index >> 1) & 3)));
-          spv::Id swizzle_word = builder_->createLoad(
-              builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                          id_vector_temp_),
-              spv::NoPrecision);
-          u32 swizzle_word_offset = 3 * 4 * (fetch_constant_index & 1);
+          spv::Id swizzle_word;
+          u32 swizzle_word_offset;
+          if (features_.texture_state_spec_constants) {
+            swizzle_word = GetTextureStateSpecConstant(fetch_constant_index);
+            swizzle_word_offset = kTextureStateSwizzleShift;
+          } else {
+            id_vector_temp_.clear();
+            id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTextureSwizzles));
+            id_vector_temp_.push_back(
+                builder_->makeIntConstant(static_cast<int>(fetch_constant_index >> 3)));
+            id_vector_temp_.push_back(
+                builder_->makeIntConstant(static_cast<int>((fetch_constant_index >> 1) & 3)));
+            swizzle_word = builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision);
+            swizzle_word_offset = 3 * 4 * (fetch_constant_index & 1);
+          }
           spv::Id const_float_1 = builder_->makeFloatConstant(1.0f);
           u32 result_remaining_components = used_result_nonzero_components;
           u32 result_component_index;
@@ -2032,6 +2046,11 @@ size_t SPIRVShaderTranslator::FindOrAddTextureBinding(u32 fetch_constant,
       return i;
     }
   }
+  // Created with the binding, so a module has a texture state for each fetch constant of its
+  // bindings, which is what the pipeline supplies.
+  if (features_.texture_state_spec_constants) {
+    GetTextureStateSpecConstant(fetch_constant);
+  }
   size_t new_texture_binding_index = texture_bindings_.size();
   TextureBinding& new_texture_binding = texture_bindings_.emplace_back();
   new_texture_binding.fetch_constant = fetch_constant;
@@ -2071,6 +2090,20 @@ size_t SPIRVShaderTranslator::FindOrAddTextureBinding(u32 fetch_constant,
     main_interface_.push_back(new_texture_binding.variable);
   }
   return new_texture_binding_index;
+}
+
+spv::Id SPIRVShaderTranslator::GetTextureStateSpecConstant(u32 fetch_constant) {
+  spv::Id& id = texture_state_spec_constants_[fetch_constant & 31];
+  if (id == spv::NoResult) {
+    // The default (unsigned, RGBA) is what a pipeline without the constant gets.
+    id = builder_->makeUintConstant(
+        TextureStateValue(u8(std::to_underlying(xenos::TextureSign::kUnsigned) * 0b01010101),
+                          xenos::REXGPU_SWIZZLE_RGBA),
+        true);
+    builder_->addDecoration(id, spv::DecorationSpecId, int(TextureStateSpecId(fetch_constant)));
+    builder_->addName(id, std::format("xe_texture{}_state", fetch_constant).c_str());
+  }
+  return id;
 }
 
 size_t SPIRVShaderTranslator::FindOrAddSamplerBinding(u32 fetch_constant,
