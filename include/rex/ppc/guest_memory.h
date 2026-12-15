@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <rex/platform.h>
 #include <rex/types.h>
 
@@ -56,6 +58,35 @@ inline u8* FoldedStoreAddress(u8* base, u32 address, u32 size) {
     pages[(physical + size - 1) >> kDirtyPageShift] = 1;
   }
   return base + folded;
+}
+
+/**
+ * Marks the physical pages a host write to a guest range touched, as a folded store would, so a
+ * host without page protection sees it too. Only WebAssembly reads the map; elsewhere host writes
+ * are found through write faults, and this does nothing.
+ *
+ * @param address Guest address of the write, in any view (ranges outside physical memory are
+ *        ignored).
+ * @param length Bytes written.
+ */
+inline void MarkGuestRangeWritten(u32 address, u32 length) {
+#if REX_PLATFORM_EMSCRIPTEN
+  if (!length) {
+    return;
+  }
+  const u32 physical = FoldGuestAddress(address) - kFoldedPhysicalBase;
+  if (physical >= kFoldedPhysicalSize) {
+    return;
+  }
+  const u64 last = std::min<u64>(u64{physical} + length - 1, kFoldedPhysicalSize - 1);
+  volatile u8* pages = detail::physical_dirty_pages;
+  for (u64 page = physical >> kDirtyPageShift; page <= (last >> kDirtyPageShift); ++page) {
+    pages[page] = 1;
+  }
+#else
+  (void)address;
+  (void)length;
+#endif
 }
 
 /**

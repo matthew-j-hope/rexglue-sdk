@@ -17,6 +17,14 @@
 #include <string_view>
 #include <vector>
 
+#include <fstream>
+#include <iterator>
+#include <cstring>
+#include <format>
+#include <mutex>
+
+#include <xxhash.h>
+
 #include <rex/logging/log_category.h>
 #include <rex/platform.h>
 
@@ -107,11 +115,35 @@ WebGPUProvider::~WebGPUProvider() {
 
 std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSettings& settings) {
   auto provider = std::make_unique<WebGPUProvider>(Key{}, settings);
+#if REX_PLATFORM_EMSCRIPTEN
+  // Browser WebGPU objects belong to the worker that made them: the command processor creates the
+  // device on its own thread (InitializeDevice from SetupContext).
+  return provider;
+#else
+  if (!provider->InitializeDevice()) {
+    return nullptr;
+  }
+  return provider;
+#endif
+}
 
+bool WebGPUProvider::InitializeDevice() {
+  if (device_) {
+    return true;
+  }
+  const WebGPUSettings& settings = settings_;
+  WebGPUProvider* provider = this;
+#if REX_PLATFORM_EMSCRIPTEN
+  // Waits need JSPI (or Asyncify) in the browser.
+  static const std::array<wgpu::InstanceFeatureName, 1> kInstanceFeatures = {
+      wgpu::InstanceFeatureName::TimedWaitAny,
+  };
+#else
   static const std::array<wgpu::InstanceFeatureName, 2> kInstanceFeatures = {
       wgpu::InstanceFeatureName::TimedWaitAny,
       wgpu::InstanceFeatureName::ShaderSourceSPIRV,
   };
+#endif
   wgpu::InstanceDescriptor instance_descriptor{};
   instance_descriptor.requiredFeatureCount = kInstanceFeatures.size();
   instance_descriptor.requiredFeatures = kInstanceFeatures.data();
@@ -153,17 +185,19 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
   provider->instance_ = wgpu::CreateInstance(&instance_descriptor);
   if (!provider->instance_) {
     REXGPU_ERROR("WebGPU: failed to create the instance");
-    return nullptr;
+    return false;
   }
 
   wgpu::RequestAdapterOptions adapter_options{};
   adapter_options.powerPreference = wgpu::PowerPreference::HighPerformance;
   const std::string backend = settings.backend.Get();
+#if !REX_PLATFORM_EMSCRIPTEN
   if (backend == "vulkan") {
     adapter_options.backendType = wgpu::BackendType::Vulkan;
   } else if (backend == "d3d12") {
     adapter_options.backendType = wgpu::BackendType::D3D12;
   }
+#endif
   wgpu::Adapter adapter;
   std::string adapter_error;
   provider->Wait(provider->instance_.RequestAdapter(
@@ -178,7 +212,7 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
       }));
   if (!adapter) {
     REXGPU_ERROR("WebGPU: no adapter for backend '{}': {}", backend, adapter_error);
-    return nullptr;
+    return false;
   }
   provider->adapter_ = adapter;
 
@@ -189,7 +223,9 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
 
   std::vector<wgpu::FeatureName> features;
   for (wgpu::FeatureName feature : {
+#if !REX_PLATFORM_EMSCRIPTEN
            wgpu::FeatureName::ImplicitDeviceSynchronization,
+#endif
            wgpu::FeatureName::TextureCompressionBC,
            wgpu::FeatureName::Float32Filterable,
            wgpu::FeatureName::DepthClipControl,
@@ -204,11 +240,13 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
       features.push_back(feature);
     }
   }
+#if !REX_PLATFORM_EMSCRIPTEN
   if (!adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)) {
     // The GPU thread and the present thread share the device.
     REXGPU_ERROR("WebGPU: the adapter has no implicit device synchronization");
-    return nullptr;
+    return false;
   }
+#endif
 
   wgpu::Limits adapter_limits;
   adapter.GetLimits(&adapter_limits);
@@ -252,9 +290,10 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
       }));
   if (!device) {
     REXGPU_ERROR("WebGPU: failed to create the device: {}", device_error);
-    return nullptr;
+    return false;
   }
   provider->device_ = device;
+#if !REX_PLATFORM_EMSCRIPTEN
   // Dawn reports details here, such as the spirv-val message behind a rejected shader.
   device.SetLoggingCallback([](wgpu::LoggingType type, wgpu::StringView message) {
     static std::atomic<u32> logged{0};
@@ -265,12 +304,14 @@ std::unique_ptr<WebGPUProvider> WebGPUProvider::Create(bool, const WebGPUSetting
     REXGPU_WARN("WebGPU: Dawn {}: {}", type == wgpu::LoggingType::Error ? "error" : "warning",
                 std::string_view(message.data, message.length));
   });
+#endif
   provider->queue_ = device.GetQueue();
   device.GetLimits(&provider->limits_);
   REXGPU_INFO("WebGPU: device created, max buffer {} MB, max storage binding {} MB",
               provider->limits_.maxBufferSize >> 20,
               provider->limits_.maxStorageBufferBindingSize >> 20);
-  return provider;
+  provider->LoadWGSLCache();
+  return true;
 }
 
 std::unique_ptr<Presenter> WebGPUProvider::CreatePresenter(
@@ -296,6 +337,87 @@ bool WebGPUProvider::WaitForIdle() const {
                                     success = status == wgpu::QueueWorkDoneStatus::Success;
                                   }));
   return success;
+}
+
+void WebGPUProvider::LoadWGSLCache() {
+  const std::string& path = settings_.wgsl_cache.Get();
+  if (path.empty()) {
+    return;
+  }
+  // "KPWGSL1\n", then per module: hash (u64 little-endian), size (u32), WGSL text.
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    REXGPU_ERROR("WebGPU: cannot open the WGSL cache {}", path);
+    return;
+  }
+  std::vector<u8> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  static constexpr char kMagic[] = "KPWGSL1\n";
+  if (data.size() < 8 || std::memcmp(data.data(), kMagic, 8) != 0) {
+    REXGPU_ERROR("WebGPU: {} is not a WGSL cache", path);
+    return;
+  }
+  size_t offset = 8;
+  while (offset + 12 <= data.size()) {
+    u64 hash;
+    u32 size;
+    std::memcpy(&hash, data.data() + offset, sizeof(hash));
+    std::memcpy(&size, data.data() + offset + 8, sizeof(size));
+    offset += 12;
+    if (offset + size > data.size()) {
+      REXGPU_ERROR("WebGPU: the WGSL cache {} is truncated", path);
+      break;
+    }
+    wgsl_cache_.emplace(hash, std::string(reinterpret_cast<const char*>(data.data() + offset), size));
+    offset += size;
+  }
+  REXGPU_INFO("WebGPU: {} shader modules in the WGSL cache {}", wgsl_cache_.size(), path);
+}
+
+wgpu::ShaderModule WebGPUProvider::CreateSPIRVModule(const char* label, const u32* code,
+                                                     size_t word_count,
+                                                     bool allow_non_uniform_derivatives,
+                                                     u64 cache_key) const {
+  const u64 hash = cache_key ? cache_key : XXH3_64bits(code, word_count * sizeof(u32));
+  const std::string& dump = settings_.spirv_dump.Get();
+  if (!dump.empty()) {
+    std::lock_guard<std::mutex> lock(spirv_dump_mutex_);
+    if (spirv_dumped_.emplace(hash, true).second) {
+      const std::string path = std::format("{}/{:016X}.spv", dump, hash);
+      std::ofstream file(path, std::ios::binary);
+      file.write(reinterpret_cast<const char*>(code),
+                 static_cast<std::streamsize>(word_count * sizeof(u32)));
+      if (!file) {
+        REXGPU_ERROR("WebGPU: cannot write {}", path);
+      }
+    }
+  }
+  if (auto it = wgsl_cache_.find(hash); it != wgsl_cache_.end()) {
+    return CreateWGSLModule(label, it->second.c_str());
+  }
+  if (!wgsl_cache_.empty() || settings_.wgsl_only.Get()) {
+    ++wgsl_cache_misses_;
+    REXGPU_WARN("WebGPU: shader module {} ({:016X}) is not in the WGSL cache", label ? label : "",
+                hash);
+  }
+#if REX_PLATFORM_EMSCRIPTEN
+  return nullptr;
+#else
+  if (settings_.wgsl_only.Get()) {
+    return nullptr;
+  }
+  wgpu::ShaderSourceSPIRV source{};
+  source.codeSize = static_cast<u32>(word_count);
+  source.code = code;
+  wgpu::DawnShaderModuleSPIRVOptionsDescriptor spirv_options{};
+  if (allow_non_uniform_derivatives) {
+    spirv_options.allowNonUniformDerivatives = true;
+    source.nextInChain = &spirv_options;
+  }
+  wgpu::ShaderModuleDescriptor descriptor{};
+  descriptor.nextInChain = &source;
+  descriptor.label = label;
+  return device_.CreateShaderModule(&descriptor);
+#endif
 }
 
 wgpu::ShaderModule WebGPUProvider::CreateWGSLModule(const char* label, const char* source) const {

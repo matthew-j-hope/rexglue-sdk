@@ -21,6 +21,10 @@
 #include "gpu/xenos/shared_memory.h"
 #include <rex/math.h>
 #include <rex/memory.h>
+#include <rex/platform.h>
+#if REX_PLATFORM_EMSCRIPTEN
+#include <rex/ppc/guest_memory.h>
+#endif
 
 namespace rex::gpu {
 
@@ -344,6 +348,39 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 
+void SharedMemory::PollCpuWrites(u32 start, u32 length) {
+#if REX_PLATFORM_EMSCRIPTEN
+  if (!length || start >= kBufferSize) {
+    return;
+  }
+  length = std::min(length, kBufferSize - start);
+  if (!rex::ppc::IsPhysicalDirty(start, length)) {
+    return;
+  }
+  // Each run of written pages is reported as one write, as the faults of a native host would.
+  const u32 page_first = start >> rex::ppc::kDirtyPageShift;
+  const u32 page_last = (start + length - 1) >> rex::ppc::kDirtyPageShift;
+  u32 run_first = UINT32_MAX;
+  for (u32 page = page_first; page <= page_last + 1; ++page) {
+    const bool written =
+        page <= page_last &&
+        rex::ppc::TestAndClearPhysicalDirty(page << rex::ppc::kDirtyPageShift, 1);
+    if (written) {
+      if (run_first == UINT32_MAX) {
+        run_first = page;
+      }
+    } else if (run_first != UINT32_MAX) {
+      write_watch_.NotifyPhysicalWrites({run_first << rex::ppc::kDirtyPageShift,
+                                         (page - run_first) << rex::ppc::kDirtyPageShift});
+      run_first = UINT32_MAX;
+    }
+  }
+#else
+  (void)start;
+  (void)length;
+#endif
+}
+
 bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count) {
   if (ranges == nullptr || !count) {
     return true;
@@ -391,6 +428,7 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   merged_ranges.resize(merged_write + 1);
 
   for (const std::pair<u32, u32>& range : merged_ranges) {
+    PollCpuWrites(range.first, range.second);
     if (!AllocateHostGPUMemory(range.first, range.second)) {
       return false;
     }
@@ -484,6 +522,7 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
 
   REX_PROFILE_SCOPE("gpu");
 
+  PollCpuWrites(start, length);
   if (!AllocateHostGPUMemory(start, length)) {
     return false;
   }

@@ -915,6 +915,9 @@ PrimitiveProcessor::CacheTransaction::CacheTransaction(PrimitiveProcessor& proce
   }
   u32 size_bytes =
       (key_.format == xenos::IndexFormat::kInt16 ? sizeof(u16) : sizeof(u32)) * key_.count;
+  // Without page protection, guest writes to the indices are found here (outside the lock, as
+  // the invalidation takes it).
+  processor_.shared_memory_.PollCpuWrites(key_.base, size_bytes);
   {
     std::lock_guard<std::mutex> cache_lock(processor_.cache_mutex_);
     auto cache_map_it = processor_.cache_map_.find(key_);

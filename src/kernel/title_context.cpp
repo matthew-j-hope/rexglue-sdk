@@ -99,20 +99,27 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
   kernel::GuestAddressSpace& memory = *StateOf(runtime_).GetAddressSpace();
   std::memcpy(memory.TranslatePhysical<u8*>(address), data.data(), data.size());
   if (!data.empty()) {
-    const u32 length = static_cast<u32>(data.size());
-    for (const u32 view_base : kPhysicalViewBases) {
-      const u32 offset = view_base == kLastViewBase ? kLastViewOffset : 0;
-      if (address < offset) {
-        continue;
-      }
-      kernel::BaseHeap* heap = memory.LookupHeap(view_base + address - offset);
-      if (heap != nullptr && heap->GetHeapType() == kernel::HeapType::kGuestPhysical) {
-        static_cast<kernel::PhysicalHeap*>(heap)->TriggerCallbacks(view_base + address - offset,
-                                                                   length, true, true);
-      }
-    }
+    NotifyPhysicalWrites({address, static_cast<u32>(data.size())});
   }
   return {};
+}
+
+void TitleContext::NotifyPhysicalWrites(PhysicalRange range) {
+  if (!range.length || !InPhysical(range.address, range.length)) {
+    return;
+  }
+  kernel::GuestAddressSpace& memory = *StateOf(runtime_).GetAddressSpace();
+  for (const u32 view_base : kPhysicalViewBases) {
+    const u32 offset = view_base == kLastViewBase ? kLastViewOffset : 0;
+    if (range.address < offset) {
+      continue;
+    }
+    kernel::BaseHeap* heap = memory.LookupHeap(view_base + range.address - offset);
+    if (heap != nullptr && heap->GetHeapType() == kernel::HeapType::kGuestPhysical) {
+      static_cast<kernel::PhysicalHeap*>(heap)->TriggerCallbacks(
+          view_base + range.address - offset, range.length, true, true);
+    }
+  }
 }
 
 Result<std::span<const std::byte>> TitleContext::GetReadOnlyPhysicalSpan(PhysicalRange range) {

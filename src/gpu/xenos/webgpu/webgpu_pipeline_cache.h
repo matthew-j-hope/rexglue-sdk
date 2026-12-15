@@ -12,6 +12,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <map>
 #include <unordered_map>
 #include <tuple>
@@ -112,7 +113,8 @@ class WebGPUPipelineCache {
    * if needed, and the texture layouts of groups 2 and 3.
    *
    * @param pixel_shader Null to rasterize without a pixel shader (depth only).
-   * @return Null when the state cannot be drawn on WebGPU.
+   * @return Null when the state cannot be drawn on WebGPU, or while its pipeline is still being
+   *         created in the background (IsLastPipelinePending).
    */
   wgpu::RenderPipeline ConfigurePipeline(
       WebGPUShader::WebGPUTranslation* vertex_shader,
@@ -123,6 +125,9 @@ class WebGPUPipelineCache {
       const TextureLayout*& vertex_textures_out, const TextureLayout*& pixel_textures_out);
 
   u32 GetPipelineCount() const { return static_cast<u32>(pipelines_.size()); }
+  /** Whether the last ConfigurePipeline returned null because the pipeline is still compiling. */
+  bool IsLastPipelinePending() const { return last_pipeline_pending_; }
+  u32 GetPendingPipelineCount() const { return pipelines_pending_; }
 
  private:
   /** Render pipeline state; compared and hashed as bytes, so always zeroed first. */
@@ -159,10 +164,13 @@ class WebGPUPipelineCache {
   const TextureLayout* GetTextureLayout(const WebGPUShader* shader, bool is_pixel);
   wgpu::PipelineLayout GetPipelineLayout(const TextureLayout* vertex_textures,
                                          const TextureLayout* pixel_textures, bool pixel_memexport);
+  struct AsyncPipeline;
+  /** With async set, starts a background creation that completes into it and returns null. */
   wgpu::RenderPipeline CreatePipeline(const PipelineKey& key,
                                       WebGPUShader::WebGPUTranslation* vertex_shader,
                                       WebGPUShader::WebGPUTranslation* pixel_shader,
-                                      const wgpu::PipelineLayout& layout);
+                                      const wgpu::PipelineLayout& layout,
+                                      const std::shared_ptr<AsyncPipeline>& async);
   bool CreateBindingResources();
 
   wgpu::BindGroupLayout shared_memory_layout_;
@@ -189,13 +197,25 @@ class WebGPUPipelineCache {
   struct PipelineKeyEqual {
     bool operator()(const PipelineKey& a, const PipelineKey& b) const;
   };
+  /** Result of a background pipeline creation, shared with its callback. */
+  struct AsyncPipeline {
+    bool done = false;
+    wgpu::RenderPipeline pipeline;
+    std::string error;
+  };
   struct Pipeline {
     wgpu::RenderPipeline pipeline;
     const TextureLayout* vertex_textures;
     const TextureLayout* pixel_textures;
+    /** Set while the pipeline is being created in the background. */
+    std::shared_ptr<AsyncPipeline> async;
+    u64 vertex_hash = 0;
+    u64 pixel_hash = 0;
   };
   std::unordered_map<PipelineKey, Pipeline, PipelineKeyHasher, PipelineKeyEqual> pipelines_;
   u32 pipelines_failed_ = 0;
+  u32 pipelines_pending_ = 0;
+  bool last_pipeline_pending_ = false;
 
  private:
   bool TranslateAnalyzedShader(WebGPUShader::WebGPUTranslation& translation);

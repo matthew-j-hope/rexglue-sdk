@@ -10,6 +10,8 @@
 
 #include "gpu/xenos/webgpu/webgpu_shader.h"
 
+#include <xxhash.h>
+
 #include <rex/logging/log_category.h>
 
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
@@ -27,22 +29,27 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
     module_error_ = "no SPIR-V";
     return shader_module_;
   }
-  wgpu::ShaderSourceSPIRV source{};
-  source.codeSize = static_cast<u32>(binary.size() / 4);
-  source.code = reinterpret_cast<const u32*>(binary.data());
-  // Guest shaders take derivatives (texture LOD) in control flow WGSL cannot prove uniform; the
-  // result there is as undefined on the host as on the guest.
-  wgpu::DawnShaderModuleSPIRVOptionsDescriptor spirv_options{};
-  spirv_options.allowNonUniformDerivatives = true;
-  source.nextInChain = &spirv_options;
-  wgpu::ShaderModuleDescriptor descriptor{};
-  descriptor.nextInChain = &source;
   // Parse errors come back in the compilation info; errors of the backend compile (Tint's output
   // rejected by the driver's SPIR-V or HLSL compiler) only reach an error scope. The present
   // thread uses the device too, so an error of its own could land here: harmless.
   const wgpu::Device& device = provider.GetDevice();
   device.PushErrorScope(wgpu::ErrorFilter::Validation);
-  wgpu::ShaderModule module = device.CreateShaderModule(&descriptor);
+  // Guest shaders take derivatives (texture LOD) in control flow WGSL cannot prove uniform; the
+  // result there is as undefined on the host as on the guest.
+  // The WGSL cache key: what was translated, not the SPIR-V bytes (see CreateSPIRVModule). Bump
+  // kTranslationVersion when the translator's output changes, so stale cache entries miss.
+  static constexpr u64 kTranslationVersion = 1;
+  const u64 key_data[] = {kTranslationVersion, GetShader().GetUcodeDataHash(),
+                          u64(GetShader().GetType()), GetModification()};
+  const u64 cache_key = XXH3_64bits(key_data, sizeof(key_data)) | 1;
+  wgpu::ShaderModule module = provider.CreateSPIRVModule(
+      nullptr, reinterpret_cast<const u32*>(binary.data()), binary.size() / 4, true, cache_key);
+  if (!module) {
+    device.PopErrorScope(wgpu::CallbackMode::AllowSpontaneous,
+                         [](wgpu::PopErrorScopeStatus, wgpu::ErrorType, wgpu::StringView) {});
+    module_error_ = "not in the WGSL cache";
+    return shader_module_;
+  }
   std::string scope_error;
   provider.Wait(device.PopErrorScope(
       wgpu::CallbackMode::WaitAnyOnly,

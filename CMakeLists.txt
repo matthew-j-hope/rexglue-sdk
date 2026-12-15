@@ -59,9 +59,9 @@ option(REXGLUE_VERIFY_HEADERS "Create the CMake targets that compile each public
 
 set(REXGLUE_GPU_D3D12 OFF)
 
-# The WebGPU Xenos driver on Dawn. Native Windows only for now: the web build joins it with
-# emdawnwebgpu later.
-if (WIN32 AND NOT EMSCRIPTEN)
+# The WebGPU Xenos driver: on Dawn natively (Windows), on the browser's WebGPU through
+# emdawnwebgpu under Emscripten.
+if ((WIN32 AND NOT EMSCRIPTEN) OR EMSCRIPTEN)
   set(_rexglue_webgpu_default ON)
 else ()
   set(_rexglue_webgpu_default OFF)

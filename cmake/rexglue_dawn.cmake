@@ -19,6 +19,39 @@ else ()
   set(_rexglue_dawn_package "")
 endif ()
 
+# Emscripten: the release's emdawnwebgpu package, used as a local Emscripten port
+# (--use-port=<package>/emdawnwebgpu.port.py), which implements webgpu.h on the browser's WebGPU.
+if (EMSCRIPTEN)
+  set(_rexglue_emdawnwebgpu_sha256 "b150acdd770b5376c4a552818518701c0713385119dc3fdd1b9a52669ac6ecec")
+  set(dawn_dir "${CMAKE_BINARY_DIR}/_deps/dawn-${REXGLUE_DAWN_TAG}")
+  set(port_file "${dawn_dir}/emdawnwebgpu_pkg/emdawnwebgpu.port.py")
+  if (NOT EXISTS "${port_file}")
+    set(archive "${dawn_dir}/emdawnwebgpu_pkg-${REXGLUE_DAWN_TAG}.zip")
+    set(url "https://github.com/google/dawn/releases/download/${REXGLUE_DAWN_TAG}/"
+            "emdawnwebgpu_pkg-${REXGLUE_DAWN_TAG}.zip"
+    )
+    string(JOIN "" url ${url})
+    message(STATUS "Downloading emdawnwebgpu ${REXGLUE_DAWN_TAG}")
+    file(
+      DOWNLOAD "${url}" "${archive}"
+      EXPECTED_HASH SHA256=${_rexglue_emdawnwebgpu_sha256}
+      STATUS download_status
+      TLS_VERIFY ON
+    )
+    list(GET download_status 0 download_code)
+    if (NOT download_code EQUAL 0)
+      file(REMOVE "${archive}")
+      message(FATAL_ERROR "emdawnwebgpu download failed: ${download_status} (${url})")
+    endif ()
+    file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${dawn_dir}")
+    file(REMOVE "${archive}")
+  endif ()
+  add_library(rex-dawn INTERFACE IMPORTED GLOBAL)
+  target_compile_options(rex-dawn INTERFACE "--use-port=${port_file}")
+  target_link_options(rex-dawn INTERFACE "--use-port=${port_file}")
+  return()
+endif ()
+
 set(REXGLUE_DAWN_ROOT
     ""
     CACHE PATH "Unpacked Dawn release to use instead of downloading the pinned one"

@@ -20,6 +20,11 @@
 #endif
 #include <xxhash.h>
 
+#include <rex/platform.h>
+#if REX_PLATFORM_EMSCRIPTEN
+#include <emscripten/emscripten.h>
+#endif
+
 #include <rex/bit.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
@@ -65,6 +70,11 @@ bool WebGPUCommandProcessor::SetupContext() {
   provider_ = static_cast<const WebGPUProvider*>(graphics_system_->GetProvider());
   if (!provider_) {
     REXGPU_ERROR("WebGPU: no provider for the command processor");
+    return false;
+  }
+  // In the browser the device is made here, on the thread that uses it.
+  if (!const_cast<WebGPUProvider*>(provider_)->InitializeDevice()) {
+    REXGPU_ERROR("WebGPU: failed to create the device");
     return false;
   }
   upload_buffer_pool_ = std::make_unique<WebGPUUploadBufferPool>(*provider_);
@@ -211,6 +221,8 @@ bool WebGPUCommandProcessor::EnsureRenderPass() {
     color_attachment_count = i + 1;
   }
   wgpu::RenderPassDepthStencilAttachment depth_attachment{};
+  // Browsers reject a non-finite clear value even when the pass loads depth (the default is NaN).
+  depth_attachment.depthClearValue = 0.0f;
   wgpu::RenderPassDescriptor descriptor{};
   descriptor.colorAttachmentCount = color_attachment_count;
   descriptor.colorAttachments = color_attachments;
@@ -477,7 +489,11 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
       normalized_depth_control, normalized_color_mask,
       render_target_cache_->GetLastUpdateRenderPassKey(), vertex_textures, pixel_textures);
   if (!pipeline) {
-    ++draws_pipeline_failed_;
+    if (pipeline_cache_->IsLastPipelinePending()) {
+      ++draws_pipeline_pending_;
+    } else {
+      ++draws_pipeline_failed_;
+    }
     return true;
   }
 
@@ -1186,6 +1202,93 @@ fn apply_pwl(value : f32, channel : u32) -> f32 {
   return swap_pipeline_;
 }
 
+#if REX_PLATFORM_EMSCRIPTEN
+namespace {
+// Read by the page: sequence (0 until the first frame), width, height, row pitch in bytes, and the
+// wasm address of the RGBA8 pixels. Two pixel buffers alternate so the page reads a whole frame.
+struct WebFrame {
+  std::atomic<u32> sequence{0};
+  std::atomic<u32> width{0};
+  std::atomic<u32> height{0};
+  std::atomic<u32> pitch{0};
+  std::atomic<u32> pixels{0};
+};
+WebFrame web_frame;
+std::vector<u8> web_frame_pixels[2];
+}  // namespace
+#endif
+
+void WebGPUCommandProcessor::ReadBackFrontBuffer(u32 frontbuffer_width, u32 frontbuffer_height) {
+#if REX_PLATFORM_EMSCRIPTEN
+  FrontBuffer front_buffer;
+  if (!GetFrontBuffer(front_buffer)) {
+    return;
+  }
+  const u32 width = frontbuffer_width ? std::min(frontbuffer_width, front_buffer.width)
+                                      : front_buffer.width;
+  const u32 height = frontbuffer_height ? std::min(frontbuffer_height, front_buffer.height)
+                                        : front_buffer.height;
+  if (!width || !height) {
+    return;
+  }
+  const wgpu::Device& device = provider_->GetDevice();
+  if (!readback_frame_texture_ || readback_frame_texture_.GetWidth() != width ||
+      readback_frame_texture_.GetHeight() != height) {
+    wgpu::TextureDescriptor descriptor{};
+    descriptor.label = "xe_readback_frame";
+    descriptor.size = {width, height, 1};
+    descriptor.format = wgpu::TextureFormat::RGBA8Unorm;
+    descriptor.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+    readback_frame_texture_ = device.CreateTexture(&descriptor);
+    readback_frame_buffer_ = nullptr;
+  }
+  const u32 pitch = rex::RoundUpPow2(width * 4, 256u);
+  if (!readback_frame_buffer_) {
+    wgpu::BufferDescriptor descriptor{};
+    descriptor.label = "xe_readback_frame";
+    descriptor.size = u64(pitch) * height;
+    descriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
+    readback_frame_buffer_ = device.CreateBuffer(&descriptor);
+  }
+  if (!DrawFrontBuffer(front_buffer, readback_frame_texture_)) {
+    return;
+  }
+  wgpu::TexelCopyTextureInfo source{};
+  source.texture = readback_frame_texture_;
+  wgpu::TexelCopyBufferInfo destination{};
+  destination.buffer = readback_frame_buffer_;
+  destination.layout.bytesPerRow = pitch;
+  destination.layout.rowsPerImage = height;
+  wgpu::Extent3D size{width, height, 1};
+  EnsureCommandEncoder().CopyTextureToBuffer(&source, &destination, &size);
+  Submit();
+  bool mapped = false;
+  const u64 buffer_size = u64(pitch) * height;
+  provider_->Wait(readback_frame_buffer_.MapAsync(
+      wgpu::MapMode::Read, 0, buffer_size, wgpu::CallbackMode::WaitAnyOnly,
+      [&mapped](wgpu::MapAsyncStatus status, wgpu::StringView) {
+        mapped = status == wgpu::MapAsyncStatus::Success;
+      }));
+  if (!mapped) {
+    return;
+  }
+  const u32 sequence = web_frame.sequence.load() + 1;
+  std::vector<u8>& pixels = web_frame_pixels[sequence & 1];
+  pixels.resize(buffer_size);
+  std::memcpy(pixels.data(), readback_frame_buffer_.GetConstMappedRange(0, buffer_size),
+              buffer_size);
+  readback_frame_buffer_.Unmap();
+  web_frame.width.store(width);
+  web_frame.height.store(height);
+  web_frame.pitch.store(pitch);
+  web_frame.pixels.store(static_cast<u32>(reinterpret_cast<uintptr_t>(pixels.data())));
+  web_frame.sequence.store(sequence);
+#else
+  (void)frontbuffer_width;
+  (void)frontbuffer_height;
+#endif
+}
+
 bool WebGPUCommandProcessor::DrawFrontBuffer(const FrontBuffer& front_buffer,
                                              const wgpu::Texture& output) {
   wgpu::RenderPipeline pipeline = GetSwapPipeline(output.GetFormat());
@@ -1256,12 +1359,12 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   ++swap_count_;
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
-        "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} without a target ({} with pixel memexport), "
+        "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} waiting for one, {} without a target ({} with pixel memexport), "
         "{} unsupported, {} "
         "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back in {} waits; {} pipelines; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
-        draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_no_target_,
-        draws_no_target_memexport_,
+        draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_pipeline_pending_,
+        draws_no_target_, draws_no_target_memexport_,
         draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
         draws_memexport_pixel_, memexport_readbacks_, memexport_readback_flushes_,
@@ -1289,11 +1392,19 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
     profile_us_.fill(0);
     profile_start_ = now;
   }
+  if (pipeline_cache_->GetPendingPipelineCount()) {
+    // Background pipeline creations report back here too, not only when a draw asks again.
+    provider_->GetInstance().ProcessEvents();
+  }
   if (verify_shared_memory_interval_ && swap_count_ % verify_shared_memory_interval_ == 0) {
     shared_memory_->VerifyValidPages();
   }
   Presenter* presenter = graphics_system_->GetHostPresenter();
   if (!presenter) {
+#if REX_PLATFORM_EMSCRIPTEN
+    frame_resolves_.clear();
+    ReadBackFrontBuffer(frontbuffer_width, frontbuffer_height);
+#endif
     return;
   }
   const i32 present_render_target = provider_->GetSettings().present_render_target.Get();
@@ -1524,3 +1635,10 @@ std::string WebGPUCommandProcessor::DescribeRenderTarget(const wgpu::Texture& te
 }
 
 }  // namespace rex::gpu::webgpu
+
+#if REX_PLATFORM_EMSCRIPTEN
+// The page reads the latest frame through this (web/browser/index.html).
+extern "C" EMSCRIPTEN_KEEPALIVE const void* rex_webgpu_frame() {
+  return &rex::gpu::webgpu::web_frame;
+}
+#endif

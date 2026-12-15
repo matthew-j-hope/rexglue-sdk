@@ -13,6 +13,9 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include <webgpu/webgpu_cpp.h>
 
@@ -48,6 +51,12 @@ class WebGPUProvider final : public GraphicsProvider {
       Presenter::HostGPULossCallback host_gpu_loss_callback) override;
   std::unique_ptr<OverlayDrawer> CreateImmediateDrawer() override;
 
+  /**
+   * Creates the instance, adapter and device unless done. Native builds do it in Create; in the
+   * browser it must run on the thread that uses the device (the command processor's).
+   */
+  bool InitializeDevice();
+
   const wgpu::Instance& GetInstance() const { return instance_; }
   const wgpu::Adapter& GetAdapter() const { return adapter_; }
   const wgpu::Device& GetDevice() const { return device_; }
@@ -77,6 +86,25 @@ class WebGPUProvider final : public GraphicsProvider {
    */
   wgpu::ShaderModule CreateWGSLModule(const char* label, const char* source) const;
 
+  /**
+   * Creates a shader module for SPIR-V: from the WGSL cache when it holds the SPIR-V's hash,
+   * otherwise from the SPIR-V itself unless gpu.webgpu.wgsl_only is set (browsers take WGSL only).
+   * Writes the SPIR-V to gpu.webgpu.spirv_dump when set.
+   *
+   * @param allow_non_uniform_derivatives For SPIR-V input: let derivatives (texture LOD) appear in
+   *        control flow WGSL cannot prove uniform. The WGSL cache carries the same directive.
+   * @param cache_key The module's key in the WGSL cache and the dump, or 0 for the SPIR-V's hash.
+   *        Translated guest shaders need their own key: the same translation gives different
+   *        (equivalent) SPIR-V bytes on different compilers, because C++ leaves the order of
+   *        evaluating function arguments, and so of emitting nested instructions, unspecified.
+   * @return Null when the module cannot be made (a cache miss with wgsl_only).
+   */
+  wgpu::ShaderModule CreateSPIRVModule(const char* label, const u32* code, size_t word_count,
+                                       bool allow_non_uniform_derivatives,
+                                       u64 cache_key = 0) const;
+  /** Number of SPIR-V modules missing from the WGSL cache so far. */
+  u64 GetWGSLCacheMissCount() const { return wgsl_cache_misses_.load(); }
+
  private:
   const WebGPUSettings& settings_;
   wgpu::Instance instance_;
@@ -85,6 +113,13 @@ class WebGPUProvider final : public GraphicsProvider {
   wgpu::Queue queue_;
   wgpu::Limits limits_;
   std::atomic<bool> device_lost_{false};
+
+  void LoadWGSLCache();
+  // SPIR-V hash (XXH3 64) to WGSL source, loaded once.
+  std::unordered_map<u64, std::string> wgsl_cache_;
+  mutable std::mutex spirv_dump_mutex_;
+  mutable std::unordered_map<u64, bool> spirv_dumped_;
+  mutable std::atomic<u64> wgsl_cache_misses_{0};
 };
 
 }  // namespace rex::gpu::webgpu

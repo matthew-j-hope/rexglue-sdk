@@ -77,6 +77,13 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    * watch callbacks update.
    */
   ScopeGuard AcquireLock() const { return write_watch_.LockWriteWatches(); }
+
+  /**
+   * On hosts without page protection (WebAssembly), reports the guest CPU stores the folded
+   * layout's dirty-page map recorded in a range, invalidating it here and in every other watcher.
+   * Call before using cached data of the range, without holding AcquireLock. No-op elsewhere.
+   */
+  void PollCpuWrites(u32 start, u32 length);
   void UnwatchMemoryRange(WatchHandle handle);
 
   /**

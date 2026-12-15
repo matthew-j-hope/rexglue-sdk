@@ -27,6 +27,11 @@ class WebGPUSettings : public SettingOwner {
               "Dawn backend: vulkan or d3d12 (Windows), empty for Dawn's choice",
               Allowed("", "vulkan", "d3d12"), kInitOnly);
   REX_SETTING(bool, validation, false, "Enable Dawn backend validation (slow)", kInitOnly);
+  REX_SETTING(bool, async_pipelines, false,
+              "Create render pipelines in the background and skip their draws until ready. Off by "
+              "default: with D3D12's FXC (about 10 s per pipeline here) the skipped draws leave the "
+              "title's Kinect start-up waiting forever",
+              kInitOnly);
   REX_SETTING(bool, use_dxc, false,
               "Compile D3D12 shaders with DXC, which needs dxcompiler.dll and dxil.dll next to the "
               "executable; FXC otherwise",
@@ -39,6 +44,18 @@ class WebGPUSettings : public SettingOwner {
               "Debugging: present a render target instead of the front buffer: 1 the source of "
               "the resolve into the front buffer, 2 the color target with the most draws in the frame",
               Range{0, 2});
+  REX_SETTING(std::string, spirv_dump, "",
+              "Folder to write every SPIR-V shader module to, named by its hash, for "
+              "tools/web/build_wgsl_cache.py",
+              kInitOnly);
+  REX_SETTING(std::string, wgsl_cache, "",
+              "WGSL cache file (tools/web/build_wgsl_cache.py): shader modules whose SPIR-V hash is "
+              "in it are created from its WGSL. Browsers take WGSL only",
+              kInitOnly);
+  REX_SETTING(bool, wgsl_only, false,
+              "Create no shader module from SPIR-V: a module missing from gpu.webgpu.wgsl_cache "
+              "fails, as in a browser",
+              kInitOnly);
   REX_SETTING(bool, allow_present_mode_immediate, false,
               "Allow the immediate present mode (may tear) when gpu.vsync is off");
 };

@@ -27,6 +27,9 @@ if (REXGLUE_WEB)
       rexxbdm
       rexkernel
   )
+  if (REXGLUE_GPU_WEBGPU)
+    list(APPEND REXGLUE_WEB_MODULES rexgpu-xenos-webgpu)
+  endif ()
   foreach (_module IN LISTS REXGLUE_WEB_MODULES)
     target_compile_definitions(
       ${_module} PRIVATE REX_MODULE_NAME="${_module}"

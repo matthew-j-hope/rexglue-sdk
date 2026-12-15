@@ -564,6 +564,8 @@ void WebGPURenderTargetCache::ClearRectangle(WebGPURenderTarget& render_target,
   wgpu::RenderPassDescriptor pass_descriptor{};
   wgpu::RenderPassColorAttachment color_attachment{};
   wgpu::RenderPassDepthStencilAttachment depth_attachment{};
+  // Browsers reject a non-finite clear value even when the pass loads depth (the default is NaN).
+  depth_attachment.depthClearValue = 0.0f;
   if (key.is_depth) {
     depth_attachment.view = render_target.GetView();
     depth_attachment.depthLoadOp = wgpu::LoadOp::Load;
@@ -1028,6 +1030,8 @@ void WebGPURenderTargetCache::PerformTransfers(WebGPURenderTarget& dest,
 
     wgpu::RenderPassColorAttachment color_attachment{};
     wgpu::RenderPassDepthStencilAttachment depth_attachment{};
+    // Browsers reject a non-finite clear value even when the pass loads depth (the default is NaN).
+    depth_attachment.depthClearValue = 0.0f;
     wgpu::RenderPassDescriptor pass_descriptor{};
     if (dest_key.is_depth) {
       depth_attachment.view = dest.GetView();

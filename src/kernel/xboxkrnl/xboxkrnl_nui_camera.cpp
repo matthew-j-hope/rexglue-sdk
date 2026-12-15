@@ -30,6 +30,7 @@
 #include <vector>
 
 #include <rex/chrono.h>
+#include <rex/ppc/guest_memory.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/nui_camera_source.h>
 #include <rex/kernel/object/kernel_thread.h>
@@ -592,6 +593,7 @@ void NuiCamera::FeedThreadMain() {
         rendered_from_source = false;
       }
       std::memcpy(GuestPtr(depth.buffer), depth_frame.data(), kDepthFrameSize);
+      rex::ppc::MarkGuestRangeWritten(depth.buffer, kDepthFrameSize);
       StoreU32(depth.request + kFrameSequenceOffset, ++depth_sequence_);
       StoreU64(depth.request + kFrameTimestampOffset, stamp);
       CompleteRequest(depth, X_STATUS_SUCCESS, depth.length);
@@ -613,6 +615,7 @@ void NuiCamera::FeedThreadMain() {
           bytes[i + 1] = 0x80;  // neutral chroma
         }
       }
+      rex::ppc::MarkGuestRangeWritten(colour.buffer, colour.length);
       StoreU32(colour.request + kFrameSequenceOffset, ++colour_sequence_);
       StoreU64(colour.request + kFrameTimestampOffset, stamp);
       CompleteRequest(colour, X_STATUS_SUCCESS, colour.length);

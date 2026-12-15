@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+
+#include <rex/platform.h>
 #include <cstdint>
 #include <mutex>
 #include <unordered_set>
@@ -262,6 +264,31 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
 
 void TextureCache::RequestTextures(u32 used_texture_mask) {
   const auto& regs = GetRegisterFile();
+
+#if REX_PLATFORM_EMSCRIPTEN
+  // Without page protection, CPU writes to bound textures are found here, and their watches fire
+  // (which sets texture_became_outdated_ below).
+  {
+    u32 polled_remaining = used_texture_mask;
+    u32 polled_index = 0;
+    while (rex::bit_scan_forward(polled_remaining, &polled_index)) {
+      polled_remaining &= ~(UINT32_C(1) << polled_index);
+      const TextureBinding& binding = texture_bindings_[polled_index];
+      for (const Texture* texture : {binding.texture, binding.texture_signed}) {
+        if (!texture) {
+          continue;
+        }
+        const TextureKey key = texture->GetKey();
+        if (texture->GetGuestBaseSize()) {
+          GetSharedMemory().PollCpuWrites(key.base_page << 12, texture->GetGuestBaseSize());
+        }
+        if (texture->GetGuestMipsSize()) {
+          GetSharedMemory().PollCpuWrites(key.mip_page << 12, texture->GetGuestMipsSize());
+        }
+      }
+    }
+  }
+#endif
 
   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
     ResetTextureBindings();

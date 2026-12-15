@@ -10,6 +10,7 @@
 
 #include "gpu/xenos/webgpu/webgpu_pipeline_cache.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -686,21 +687,58 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
     }
   }
 
+  last_pipeline_pending_ = false;
   auto it = pipelines_.find(key);
   if (it != pipelines_.end()) {
-    vertex_textures_out = it->second.vertex_textures;
-    pixel_textures_out = it->second.pixel_textures;
-    return it->second.pipeline;
+    Pipeline& existing = it->second;
+    if (existing.async) {
+      if (!existing.async->done) {
+        // Lets finished background creations call back (in the browser they complete while
+        // this thread is suspended in a wait).
+        command_processor_.GetProvider().GetInstance().ProcessEvents();
+      }
+      if (!existing.async->done) {
+        last_pipeline_pending_ = true;
+        return nullptr;
+      }
+      --pipelines_pending_;
+      existing.pipeline = std::move(existing.async->pipeline);
+      if (!existing.pipeline) {
+        if (pipelines_failed_++ < 16) {
+          REXGPU_WARN("WebGPU: render pipeline for shaders {:016X}/{:016X} rejected: {}",
+                      existing.vertex_hash, existing.pixel_hash, existing.async->error);
+        }
+      }
+      existing.async.reset();
+    }
+    vertex_textures_out = existing.vertex_textures;
+    pixel_textures_out = existing.pixel_textures;
+    return existing.pipeline;
   }
   Pipeline pipeline;
+  pipeline.vertex_hash = vertex_shader->GetShader().GetUcodeDataHash();
+  pipeline.pixel_hash = pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0;
   pipeline.vertex_textures =
       GetTextureLayout(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()), false);
   pipeline.pixel_textures = GetTextureLayout(
       pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr, true);
+  // A pixel shader that exports to memory is created synchronously: its draws write guest
+  // memory the title may wait for (skipping a one-time draw left boot waiting forever).
+  if (command_processor_.GetProvider().GetSettings().async_pipelines.Get() &&
+      !IsPixelMemExport(pixel_shader)) {
+    pipeline.async = std::make_shared<AsyncPipeline>();
+  }
   pipeline.pipeline =
       CreatePipeline(key, vertex_shader, pixel_shader,
                      GetPipelineLayout(pipeline.vertex_textures, pipeline.pixel_textures,
-                                       IsPixelMemExport(pixel_shader)));
+                                       IsPixelMemExport(pixel_shader)),
+                     pipeline.async);
+  if (pipeline.async) {
+    ++pipelines_pending_;
+    last_pipeline_pending_ = true;
+    pipelines_.emplace(key, std::move(pipeline));
+    return nullptr;
+  }
   if (!pipeline.pipeline) {
     ++pipelines_failed_;
   }
@@ -765,7 +803,8 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
 
 wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
     const PipelineKey& key, WebGPUShader::WebGPUTranslation* vertex_shader,
-    WebGPUShader::WebGPUTranslation* pixel_shader, const wgpu::PipelineLayout& layout) {
+    WebGPUShader::WebGPUTranslation* pixel_shader, const wgpu::PipelineLayout& layout,
+    const std::shared_ptr<AsyncPipeline>& async) {
   const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
   wgpu::RenderPipelineDescriptor descriptor{};
   descriptor.layout = layout;
@@ -829,6 +868,32 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
     descriptor.fragment = &fragment;
   }
 
+  if (async) {
+    // The callback keeps its own reference, so it may complete after the cache is cleared.
+    const u64 vertex_hash = vertex_shader->GetShader().GetUcodeDataHash();
+    const u64 pixel_hash = pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0;
+    const auto started = std::chrono::steady_clock::now();
+    device.CreateRenderPipelineAsync(
+        &descriptor, wgpu::CallbackMode::AllowProcessEvents,
+        [async, vertex_hash, pixel_hash, started](wgpu::CreatePipelineAsyncStatus status,
+                                                  wgpu::RenderPipeline result,
+                                                  wgpu::StringView message) {
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+          if (ms >= 1000) {
+            REXGPU_INFO("WebGPU: render pipeline for shaders {:016X}/{:016X} took {} ms",
+                        vertex_hash, pixel_hash, ms);
+          }
+          if (status == wgpu::CreatePipelineAsyncStatus::Success) {
+            async->pipeline = std::move(result);
+          } else {
+            async->error.assign(message.data, message.length);
+          }
+          async->done = true;
+        });
+    return nullptr;
+  }
   const wgpu::Device& error_device = device;
   error_device.PushErrorScope(wgpu::ErrorFilter::Validation);
   wgpu::RenderPipeline pipeline = device.CreateRenderPipeline(&descriptor);

@@ -295,7 +295,8 @@ endif ()
 # SPIR-V toolchain (only when Vulkan backend is enabled)
 #=============================================================================
 # glslang/SPIRV - SPIR-V code generation for shader translation
-if (NOT REXGLUE_WEB)  # the Vulkan backend is not built for the web
+# The web build needs it for the WebGPU backend only (the shared SPIR-V translator).
+if (NOT REXGLUE_WEB OR REXGLUE_GPU_WEBGPU)
 set(ENABLE_GLSLANG_BINARIES OFF)
 set(ENABLE_SPVREMAPPER OFF)
 set(ENABLE_HLSL OFF)

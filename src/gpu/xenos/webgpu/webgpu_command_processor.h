@@ -158,6 +158,13 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   wgpu::RenderPipeline GetSwapPipeline(wgpu::TextureFormat format);
   /** Draws the front buffer into the guest output, and submits. */
   bool DrawFrontBuffer(const FrontBuffer& front_buffer, const wgpu::Texture& output);
+  /**
+   * Browser output, with no presenter: draws the front buffer into an RGBA8 texture and reads it
+   * back into wasm memory for the page (rex_webgpu_frame), which shows it on a canvas.
+   */
+  void ReadBackFrontBuffer(u32 frontbuffer_width, u32 frontbuffer_height);
+  wgpu::Texture readback_frame_texture_;
+  wgpu::Buffer readback_frame_buffer_;
   /** Debugging: reads back the top left of a color render target, converted to RGBA8. */
   bool ReadRenderTargetRGBA8(const wgpu::Texture& texture, u32 width, u32 height,
                              std::vector<u32>& pixels_out);
@@ -221,6 +228,7 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   u64 swap_count_ = 0;
   u64 draws_ready_ = 0;
   u64 draws_pipeline_failed_ = 0;
+  u64 draws_pipeline_pending_ = 0;
   // Draws dropped because no colour or depth target is bound (nothing to draw to).
   u64 draws_no_target_ = 0;
   // Of those, draws whose pixel shader writes memory (memexport), which are lost.

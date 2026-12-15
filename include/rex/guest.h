@@ -116,6 +116,12 @@ class IPhysicalWriteWatch {
   virtual void WatchPhysicalWrites(PhysicalRange range) = 0;
 
   /**
+   * Reports CPU writes to a range found without a write fault, as a fault would: hosts with no
+   * page protection (WebAssembly) find guest stores in the folded layout's dirty-page map.
+   */
+  virtual void NotifyPhysicalWrites(PhysicalRange range) { (void)range; }
+
+  /**
    * Takes the write watch lock for a listener that updates its own watch state.
    *
    * @return The guard, destroyed to release the lock. Listeners run under it.
