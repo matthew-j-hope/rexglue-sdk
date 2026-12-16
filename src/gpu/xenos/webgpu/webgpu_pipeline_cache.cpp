@@ -833,6 +833,7 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
   descriptor.compute.constantCount = constants.size();
   descriptor.compute.constants = constants.data();
   device.PushErrorScope(wgpu::ErrorFilter::Validation);
+  const auto started = std::chrono::steady_clock::now();
   wgpu::ComputePipeline pipeline = device.CreateComputePipeline(&descriptor);
   std::string error;
   command_processor_.GetProvider().GetInstance().WaitAny(
@@ -844,6 +845,13 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
                              }
                            }),
       UINT64_MAX);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - started)
+                      .count();
+  if (ms >= 1000) {
+    REXGPU_INFO("WebGPU: vertex shader {:016X} as compute took {} ms",
+                vertex_shader->GetShader().GetUcodeDataHash(), ms);
+  }
   if (!error.empty()) {
     REXGPU_ERROR("WebGPU: vertex shader {:016X} as compute rejected: {}",
                  vertex_shader->GetShader().GetUcodeDataHash(), error);
@@ -964,14 +972,6 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
   error_device.PushErrorScope(wgpu::ErrorFilter::Validation);
   const auto started = std::chrono::steady_clock::now();
   wgpu::RenderPipeline pipeline = device.CreateRenderPipeline(&descriptor);
-  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now() - started)
-                      .count();
-  if (ms >= 1000) {
-    REXGPU_INFO("WebGPU: render pipeline for shaders {:016X}/{:016X} took {} ms",
-                vertex_shader->GetShader().GetUcodeDataHash(),
-                pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0, ms);
-  }
   std::string error;
   const wgpu::Instance& instance = command_processor_.GetProvider().GetInstance();
   for (int scope = 0; scope < 2; ++scope) {
@@ -984,6 +984,16 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
                            }
                          }),
                      UINT64_MAX);
+  }
+  // Timed after the error scopes: in the browser creation returns at once and the GPU process
+  // compiles while the scopes are popped.
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - started)
+                      .count();
+  if (ms >= 1000) {
+    REXGPU_INFO("WebGPU: render pipeline for shaders {:016X}/{:016X} took {} ms",
+                vertex_shader->GetShader().GetUcodeDataHash(),
+                pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0, ms);
   }
   if (!error.empty()) {
     if (pipelines_failed_ < 16) {
