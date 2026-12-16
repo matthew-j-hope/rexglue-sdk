@@ -183,6 +183,11 @@ void WebGPUTextureCache::InitializeHostFormats() {
     pair.swizzle = swizzle;
   };
   const HostFormat none{};
+  bc_supported_ =
+      command_processor_.GetProvider().GetDevice().HasFeature(wgpu::FeatureName::TextureCompressionBC);
+  if (!bc_supported_) {
+    REXGPU_INFO("WebGPU: no BC texture compression, compressed textures load as RGBA8/RG8/R8");
+  }
   // Formats without a host format keep the default (unsupported) entry with an RGBA swizzle.
   for (HostFormatPair& pair : host_formats_) {
     pair.swizzle = xenos::REXGPU_SWIZZLE_RGBA;
@@ -310,9 +315,9 @@ const WebGPUTextureCache::HostFormatPair& WebGPUTextureCache::GetHostFormatPair(
     return host_format_pair;
   }
   // Compressed textures need the block size in both dimensions, and compressed 3D textures need
-  // an optional feature, so those decompress.
+  // an optional feature, so those decompress; all of them do without BC support.
   const xenos::FormatInfo* format_info = xenos::FormatInfo::Get(key.format);
-  if (key.dimension != xenos::DataDimension::k3D &&
+  if (bc_supported_ && key.dimension != xenos::DataDimension::k3D &&
       !(key.GetWidth() & (format_info->block_width - 1)) &&
       !(key.GetHeight() & (format_info->block_height - 1))) {
     return host_format_pair;

@@ -237,6 +237,10 @@ bool WebGPUProvider::InitializeDevice() {
            // Renderable 16-bit snorm, for the clamping of Xenos 16-bit fixed-point targets.
            wgpu::FeatureName::TextureFormatsTier1,
        }) {
+    if (feature == wgpu::FeatureName::TextureCompressionBC &&
+        !settings.texture_compression_bc.Get()) {
+      continue;
+    }
     if (adapter.HasFeature(feature)) {
       features.push_back(feature);
     }

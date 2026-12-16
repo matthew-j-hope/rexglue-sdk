@@ -156,6 +156,8 @@ class WebGPUTextureCache final : public TextureCache {
   HostFormatPair host_format_dxt45_unaligned_;
   HostFormatPair host_format_dxn_unaligned_;
   HostFormatPair host_format_dxt5a_unaligned_;
+  /** Without texture-compression-bc (most phone GPUs) every compressed texture decompresses. */
+  bool bc_supported_ = false;
 
   std::array<wgpu::ComputePipeline, kLoadShaderCount> load_pipelines_{};
   wgpu::ComputePipeline expand_pipeline_;

@@ -32,6 +32,10 @@ class WebGPUSettings : public SettingOwner {
               "Create render pipelines in the background and skip their draws until ready. Read "
               "at each pipeline creation, so a title can turn it on once past start-up draws it "
               "must not lose (Kinect Party's Kinect start-up waits forever on a skipped one)");
+  REX_SETTING(bool, texture_compression_bc, true,
+              "Use BC (DXT) textures where the adapter has them; false decompresses every "
+              "compressed texture, as on GPUs without them (most phones)",
+              kInitOnly);
   REX_SETTING(std::string, pipeline_list, "",
               "Pipeline list to create in the background at start-up, so the title's first use "
               "finds them ready (tools/web/build_pipeline_list.py makes it from "
