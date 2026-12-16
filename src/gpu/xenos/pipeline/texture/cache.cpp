@@ -376,6 +376,24 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
       }
       binding.texture_signed = nullptr;
     }
+#if REX_PLATFORM_EMSCRIPTEN
+    // A texture taken from the cache for a new binding was not among those polled above: find
+    // CPU writes to its memory before deciding whether it needs a load. Without this a title that
+    // cycles through buffers the CPU rewrites (the Kinect colour frames) is shown stale copies.
+    for (Texture* texture : {load_unsigned_data ? binding.texture : nullptr,
+                             load_signed_data ? binding.texture_signed : nullptr}) {
+      if (!texture) {
+        continue;
+      }
+      const TextureKey texture_key = texture->GetKey();
+      if (texture->GetGuestBaseSize()) {
+        GetSharedMemory().PollCpuWrites(texture_key.base_page << 12, texture->GetGuestBaseSize());
+      }
+      if (texture->GetGuestMipsSize()) {
+        GetSharedMemory().PollCpuWrites(texture_key.mip_page << 12, texture->GetGuestMipsSize());
+      }
+    }
+#endif
     if (load_unsigned_data) {
       queue_pending_texture_load(binding.texture);
     }
