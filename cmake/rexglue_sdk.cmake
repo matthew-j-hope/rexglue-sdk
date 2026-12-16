@@ -19,6 +19,7 @@ if (REXGLUE_WEB)
   set(REXGLUE_WEB_MODULES
       rexfilesystem
       rexapu
+      rexapu-web
       rexhid
       rexui
       rexgpu

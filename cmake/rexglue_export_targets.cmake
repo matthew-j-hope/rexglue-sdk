@@ -31,6 +31,8 @@ set(REXGLUE_MODULE_TARGETS
 )
 if (NOT REXGLUE_WEB)
   list(APPEND REXGLUE_MODULE_TARGETS rexui-sdl3 rexapu-sdl3 rexhid-sdl3 rexgpu-xenos-vulkan)
+else ()
+  list(APPEND REXGLUE_MODULE_TARGETS rexapu-web)
 endif ()
 if (WIN32)
   list(APPEND REXGLUE_MODULE_TARGETS rexhid-xinput)

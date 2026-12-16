@@ -23,4 +23,6 @@ rexglue_add_version_resource(rexapu DESCRIPTION "ReXGlue audio")
 
 if (NOT REXGLUE_WEB)
   add_subdirectory(sdl3)
+else ()
+  add_subdirectory(web)
 endif ()
