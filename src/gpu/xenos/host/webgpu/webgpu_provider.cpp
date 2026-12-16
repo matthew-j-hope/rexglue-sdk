@@ -465,8 +465,8 @@ wgpu::ShaderModule WebGPUProvider::CreateSPIRVModule(const char* label, const u3
       }
     }
   }
-  if (auto it = wgsl_cache_.find(hash); it != wgsl_cache_.end()) {
-    return CreateWGSLModule(label, it->second.c_str());
+  if (wgsl_cache_.count(hash)) {
+    return GetCachedModule(hash, label);
   }
   if (!wgsl_cache_.empty() || settings_.wgsl_only.Get()) {
     ++wgsl_cache_misses_;
@@ -492,6 +492,19 @@ wgpu::ShaderModule WebGPUProvider::CreateSPIRVModule(const char* label, const u3
   descriptor.label = label;
   return device_.CreateShaderModule(&descriptor);
 #endif
+}
+
+wgpu::ShaderModule WebGPUProvider::GetCachedModule(u64 key, const char* label) const {
+  auto source = wgsl_cache_.find(key);
+  if (source == wgsl_cache_.end()) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(wgsl_modules_mutex_);
+  wgpu::ShaderModule& module = wgsl_modules_[key];
+  if (!module) {
+    module = CreateWGSLModule(label, source->second.c_str());
+  }
+  return module;
 }
 
 wgpu::ShaderModule WebGPUProvider::CreateWGSLModule(const char* label, const char* source) const {

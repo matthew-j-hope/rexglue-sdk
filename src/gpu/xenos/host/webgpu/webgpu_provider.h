@@ -103,6 +103,13 @@ class WebGPUProvider final : public GraphicsProvider {
                                        bool allow_non_uniform_derivatives,
                                        u64 cache_key = 0) const;
   /**
+   * The module for a WGSL cache key, made once and then shared (CreateSPIRVModule returns the same
+   * object for that key), so a pipeline created ahead of time from a pipeline list matches.
+   *
+   * @return Null when the key is not in the WGSL cache.
+   */
+  wgpu::ShaderModule GetCachedModule(u64 key, const char* label = nullptr) const;
+  /**
    * A compute pipeline's bind group layout, cached: GetBindGroupLayout makes a new object every
    * call (a JS object with emdawnwebgpu). The cache keeps the pipeline alive. Command processor
    * thread only.
@@ -141,6 +148,8 @@ class WebGPUProvider final : public GraphicsProvider {
   mutable std::mutex spirv_dump_mutex_;
   mutable std::unordered_map<u64, bool> spirv_dumped_;
   mutable std::atomic<u64> wgsl_cache_misses_{0};
+  mutable std::mutex wgsl_modules_mutex_;
+  mutable std::unordered_map<u64, wgpu::ShaderModule> wgsl_modules_;
   struct CachedBindGroupLayout {
     wgpu::ComputePipeline pipeline;
     wgpu::BindGroupLayout layout;

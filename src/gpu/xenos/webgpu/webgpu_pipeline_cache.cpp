@@ -12,7 +12,10 @@
 
 #include <chrono>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include <SPIRV/spirv.hpp>
@@ -65,7 +68,12 @@ bool WebGPUPipelineCache::Initialize() {
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
       features, /*native_2x_msaa_with_attachments=*/false,
       /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false);
-  return CreateBindingResources();
+  if (!CreateBindingResources()) {
+    return false;
+  }
+  LoadPipelineList();
+  PumpPipelineList();
+  return true;
 }
 
 void WebGPUPipelineCache::Shutdown() {
@@ -74,6 +82,18 @@ void WebGPUPipelineCache::Shutdown() {
                 pipelines_failed_);
     pipelines_failed_ = 0;
   }
+  if (list_pipelines_started_) {
+    REXGPU_INFO("WebGPU: {} of {} pipelines from the pipeline list used", list_pipelines_used_,
+                list_pipelines_started_);
+    list_pipelines_started_ = 0;
+    list_pipelines_used_ = 0;
+  }
+  list_pipelines_.clear();
+  list_compute_pipelines_.clear();
+  list_entries_.clear();
+  list_queued_.clear();
+  list_in_flight_.clear();
+  list_next_ = 0;
   pipelines_.clear();
   compute_pipelines_.clear();
   pipeline_layouts_.clear();
@@ -224,7 +244,13 @@ bool WebGPUPipelineCache::TranslateShaders(WebGPUShader::WebGPUTranslation* vert
 
 bool WebGPUPipelineCache::TranslateAnalyzedShader(WebGPUShader::WebGPUTranslation& translation) {
   Shader& shader = translation.GetShader();
-  if (!shader_translator_->TranslateAnalyzedShader(translation)) {
+  const auto translation_started = std::chrono::steady_clock::now();
+  const bool translated = shader_translator_->TranslateAnalyzedShader(translation);
+  ++translations_;
+  translation_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - translation_started)
+                         .count();
+  if (!translated) {
     REXGPU_WARN("WebGPU: shader {:016X} translation failed", shader.GetUcodeDataHash());
     return false;
   }
@@ -241,6 +267,9 @@ bool WebGPUPipelineCache::TranslateAnalyzedShader(WebGPUShader::WebGPUTranslatio
 }
 
 namespace {
+
+/** The identity of a vertex memexport compute pipeline: module key and texture states. */
+u64 ComputeContentHash(u64 module_key, const u32* states);
 
 wgpu::CompareFunction ToCompareFunction(xenos::CompareFunction function) {
   static constexpr wgpu::CompareFunction kMap[] = {
@@ -437,8 +466,8 @@ bool WebGPUPipelineCache::CreateBindingResources() {
          placeholder_sampler_;
 }
 
-const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayout(
-    const WebGPUShader* shader, bool is_pixel) {
+std::vector<u32> WebGPUPipelineCache::GetTextureLayoutKey(const WebGPUShader* shader,
+                                                         bool is_pixel) {
   std::vector<u32> key;
   key.push_back(is_pixel);
   const std::vector<SPIRVShader::TranslatedTextureBinding>* textures = nullptr;
@@ -453,6 +482,16 @@ const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayout(
       key.push_back(static_cast<u32>(texture.dimension));
     }
   }
+  return key;
+}
+
+const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayoutForKey(
+    const std::vector<u32>& key) {
+  if (key.size() < 2) {
+    return nullptr;
+  }
+  const bool is_pixel = key[0] != 0;
+  const size_t sampler_count = key[1];
   auto it = texture_layouts_.find(key);
   if (it != texture_layouts_.end()) {
     return it->second.get();
@@ -504,7 +543,7 @@ const WebGPUPipelineCache::TextureLayout* WebGPUPipelineCache::GetTextureLayout(
   group_descriptor.entries = group_entries.data();
   layout->placeholder_bind_group = device.CreateBindGroup(&group_descriptor);
   const TextureLayout* result = layout.get();
-  texture_layouts_.emplace(std::move(key), std::move(layout));
+  texture_layouts_.emplace(key, std::move(layout));
   return result;
 }
 
@@ -698,14 +737,58 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
                      key.texture_states);
   }
   last_pipeline_pending_ = false;
+  const bool async_pipelines = command_processor_.GetProvider().GetSettings().async_pipelines.Get();
   auto it = pipelines_.find(key);
+  const bool first_use = it == pipelines_.end();
+  if (it == pipelines_.end() && !list_pipelines_.empty()) {
+    // Started at start-up from the pipeline list: take it over, done or still compiling.
+    auto listed = list_pipelines_.find(GetPipelineContentHash(
+        key, vertex_shader->GetModuleKey(), pixel_shader ? pixel_shader->GetModuleKey() : 0));
+    if (listed != list_pipelines_.end()) {
+      Pipeline adopted;
+      adopted.vertex_hash = vertex_shader->GetShader().GetUcodeDataHash();
+      adopted.pixel_hash = pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0;
+      adopted.vertex_textures =
+          GetTextureLayout(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()), false);
+      adopted.pixel_textures = GetTextureLayout(
+          pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr,
+          true);
+      adopted.async = std::move(listed->second.async);
+      adopted.future = listed->second.future;
+      list_pipelines_.erase(listed);
+      ++pipelines_pending_;
+      ++list_pipelines_used_;
+      RecordRenderPipeline(key, vertex_shader, pixel_shader);
+      it = pipelines_.emplace(key, std::move(adopted)).first;
+    }
+  }
+  if (it == pipelines_.end() && !list_queued_.empty()) {
+    // Listed but not started yet: create it now as usual, and not again from the list.
+    auto queued = list_queued_.find(GetPipelineContentHash(
+        key, vertex_shader->GetModuleKey(), pixel_shader ? pixel_shader->GetModuleKey() : 0));
+    if (queued != list_queued_.end()) {
+      list_entries_[queued->second].consumed = true;
+      list_queued_.erase(queued);
+    }
+  }
+  if (first_use) {
+    PumpPipelineList();
+  }
   if (it != pipelines_.end()) {
     Pipeline& existing = it->second;
     if (existing.async) {
       if (!existing.async->done) {
-        // Lets finished background creations call back (in the browser they complete while
-        // this thread is suspended in a wait).
-        command_processor_.GetProvider().GetInstance().ProcessEvents();
+        if (existing.future.id) {
+          // From the pipeline list. Without async pipelines, and for pixel memexport (see below),
+          // the draw must not be skipped: wait for it.
+          const bool wait = !async_pipelines || IsPixelMemExport(pixel_shader);
+          command_processor_.GetProvider().GetInstance().WaitAny(existing.future,
+                                                                 wait ? UINT64_MAX : 0);
+        } else {
+          // Lets finished background creations call back (in the browser they complete while
+          // this thread is suspended in a wait).
+          command_processor_.GetProvider().GetInstance().ProcessEvents();
+        }
       }
       if (!existing.async->done) {
         last_pipeline_pending_ = true;
@@ -734,15 +817,21 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
       pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr, true);
   // A pixel shader that exports to memory is created synchronously: its draws write guest
   // memory the title may wait for (skipping a one-time draw left boot waiting forever).
-  if (command_processor_.GetProvider().GetSettings().async_pipelines.Get() &&
-      !IsPixelMemExport(pixel_shader)) {
+  if (async_pipelines && !IsPixelMemExport(pixel_shader)) {
     pipeline.async = std::make_shared<AsyncPipeline>();
   }
-  pipeline.pipeline =
-      CreatePipeline(key, vertex_shader, pixel_shader,
-                     GetPipelineLayout(pipeline.vertex_textures, pipeline.pixel_textures,
-                                       IsPixelMemExport(pixel_shader)),
-                     pipeline.async);
+  RecordRenderPipeline(key, vertex_shader, pixel_shader);
+  const WebGPUShader* vertex_webgpu_shader =
+      static_cast<const WebGPUShader*>(&vertex_shader->GetShader());
+  const WebGPUShader* pixel_webgpu_shader =
+      pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr;
+  pipeline.pipeline = CreatePipeline(
+      key, vertex_shader->GetShaderModule(),
+      pixel_shader ? &pixel_shader->GetShaderModule() : nullptr,
+      GetFetchConstantMask(vertex_webgpu_shader), GetFetchConstantMask(pixel_webgpu_shader),
+      GetPipelineLayout(pipeline.vertex_textures, pipeline.pixel_textures,
+                        IsPixelMemExport(pixel_shader)),
+      pipeline.async, pipeline.vertex_hash, pipeline.pixel_hash);
   if (pipeline.async) {
     ++pipelines_pending_;
     last_pipeline_pending_ = true;
@@ -777,14 +866,20 @@ void WebGPUPipelineCache::GetTextureStates(const WebGPUShader* shader, u32* stat
   }
 }
 
-void WebGPUPipelineCache::MakeTextureStateConstants(const WebGPUShader* shader, const u32* states,
+u32 WebGPUPipelineCache::GetFetchConstantMask(const WebGPUShader* shader) {
+  u32 fetch_constants = 0;
+  if (shader) {
+    for (const SPIRVShader::TranslatedTextureBinding& binding :
+         shader->GetTextureBindingsAfterTranslation()) {
+      fetch_constants |= UINT32_C(1) << (binding.fetch_constant & 31);
+    }
+  }
+  return fetch_constants;
+}
+
+void WebGPUPipelineCache::MakeTextureStateConstants(u32 fetch_constants, const u32* states,
                                                     std::vector<std::string>& names,
                                                     std::vector<wgpu::ConstantEntry>& entries) {
-  u32 fetch_constants = 0;
-  for (const SPIRVShader::TranslatedTextureBinding& binding :
-       shader->GetTextureBindingsAfterTranslation()) {
-    fetch_constants |= UINT32_C(1) << (binding.fetch_constant & 31);
-  }
   names.clear();
   entries.clear();
   // Reserved up front: the entries point into the strings.
@@ -812,6 +907,34 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
   }
   const TextureLayout* vertex_textures =
       GetTextureLayout(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()), false);
+  RecordComputePipeline(vertex_shader, compute_key.second.data());
+  if (!list_queued_.empty()) {
+    auto queued = list_queued_.find(
+        ComputeContentHash(vertex_shader->GetModuleKey(), compute_key.second.data()));
+    if (queued != list_queued_.end()) {
+      list_entries_[queued->second].consumed = true;
+      list_queued_.erase(queued);
+    }
+  }
+  if (!list_compute_pipelines_.empty()) {
+    auto listed = list_compute_pipelines_.find(
+        ComputeContentHash(vertex_shader->GetModuleKey(), compute_key.second.data()));
+    if (listed != list_compute_pipelines_.end()) {
+      std::string error;
+      wgpu::ComputePipeline pipeline =
+          listed->second.Take(command_processor_.GetProvider(), error);
+      list_compute_pipelines_.erase(listed);
+      ++list_pipelines_used_;
+      if (!error.empty()) {
+        REXGPU_ERROR("WebGPU: vertex shader {:016X} as compute rejected: {}",
+                     vertex_shader->GetShader().GetUcodeDataHash(), error);
+      }
+      compute_pipelines_.emplace(std::move(compute_key),
+                                 std::make_pair(pipeline, vertex_textures));
+      vertex_textures_out = vertex_textures;
+      return pipeline;
+    }
+  }
   const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
   const wgpu::BindGroupLayout layouts[] = {
       shared_memory_compute_layout_,
@@ -828,8 +951,8 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
   descriptor.compute.entryPoint = "main";
   std::vector<std::string> constant_names;
   std::vector<wgpu::ConstantEntry> constants;
-  MakeTextureStateConstants(vertex_webgpu_shader, compute_key.second.data(), constant_names,
-                            constants);
+  MakeTextureStateConstants(GetFetchConstantMask(vertex_webgpu_shader), compute_key.second.data(),
+                            constant_names, constants);
   descriptor.compute.constantCount = constants.size();
   descriptor.compute.constants = constants.data();
   device.PushErrorScope(wgpu::ErrorFilter::Validation);
@@ -863,18 +986,20 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
 }
 
 wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
-    const PipelineKey& key, WebGPUShader::WebGPUTranslation* vertex_shader,
-    WebGPUShader::WebGPUTranslation* pixel_shader, const wgpu::PipelineLayout& layout,
-    const std::shared_ptr<AsyncPipeline>& async) {
+    const PipelineKey& key, const wgpu::ShaderModule& vertex_module,
+    const wgpu::ShaderModule* pixel_module, u32 vertex_fetch_constants,
+    u32 pixel_fetch_constants, const wgpu::PipelineLayout& layout,
+    const std::shared_ptr<AsyncPipeline>& async, u64 vertex_hash, u64 pixel_hash,
+    wgpu::Future* future_out) {
   const wgpu::Device& device = command_processor_.GetProvider().GetDevice();
   wgpu::RenderPipelineDescriptor descriptor{};
   descriptor.layout = layout;
-  descriptor.vertex.module = vertex_shader->GetShaderModule();
+  descriptor.vertex.module = vertex_module;
   descriptor.vertex.entryPoint = "main";
   std::vector<std::string> vertex_constant_names, pixel_constant_names;
   std::vector<wgpu::ConstantEntry> vertex_constants, pixel_constants;
-  MakeTextureStateConstants(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()),
-                            key.texture_states, vertex_constant_names, vertex_constants);
+  MakeTextureStateConstants(vertex_fetch_constants, key.texture_states, vertex_constant_names,
+                            vertex_constants);
   descriptor.vertex.constantCount = vertex_constants.size();
   descriptor.vertex.constants = vertex_constants.data();
 
@@ -923,10 +1048,10 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
     }
   }
   wgpu::FragmentState fragment{};
-  if (pixel_shader) {
-    fragment.module = pixel_shader->GetShaderModule();
-    MakeTextureStateConstants(static_cast<const WebGPUShader*>(&pixel_shader->GetShader()),
-                              key.texture_states, pixel_constant_names, pixel_constants);
+  if (pixel_module) {
+    fragment.module = *pixel_module;
+    MakeTextureStateConstants(pixel_fetch_constants, key.texture_states, pixel_constant_names,
+                              pixel_constants);
     fragment.constantCount = pixel_constants.size();
     fragment.constants = pixel_constants.data();
   } else {
@@ -935,17 +1060,16 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
   fragment.entryPoint = "main";
   fragment.targetCount = target_count;
   fragment.targets = targets;
-  if (pixel_shader || target_count) {
+  if (pixel_module || target_count) {
     descriptor.fragment = &fragment;
   }
 
   if (async) {
     // The callback keeps its own reference, so it may complete after the cache is cleared.
-    const u64 vertex_hash = vertex_shader->GetShader().GetUcodeDataHash();
-    const u64 pixel_hash = pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0;
     const auto started = std::chrono::steady_clock::now();
-    device.CreateRenderPipelineAsync(
-        &descriptor, wgpu::CallbackMode::AllowProcessEvents,
+    const wgpu::Future future = device.CreateRenderPipelineAsync(
+        &descriptor,
+        future_out ? wgpu::CallbackMode::WaitAnyOnly : wgpu::CallbackMode::AllowProcessEvents,
         [async, vertex_hash, pixel_hash, started](wgpu::CreatePipelineAsyncStatus status,
                                                   wgpu::RenderPipeline result,
                                                   wgpu::StringView message) {
@@ -963,6 +1087,9 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
           }
           async->done = true;
         });
+    if (future_out) {
+      *future_out = future;
+    }
     return nullptr;
   }
   const wgpu::Device& error_device = device;
@@ -991,19 +1118,287 @@ wgpu::RenderPipeline WebGPUPipelineCache::CreatePipeline(
                       std::chrono::steady_clock::now() - started)
                       .count();
   if (ms >= 1000) {
-    REXGPU_INFO("WebGPU: render pipeline for shaders {:016X}/{:016X} took {} ms",
-                vertex_shader->GetShader().GetUcodeDataHash(),
-                pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0, ms);
+    REXGPU_INFO("WebGPU: render pipeline for shaders {:016X}/{:016X} took {} ms", vertex_hash,
+                pixel_hash, ms);
   }
   if (!error.empty()) {
     if (pipelines_failed_ < 16) {
       REXGPU_WARN("WebGPU: render pipeline for shaders {:016X}/{:016X} rejected: {}",
-                  vertex_shader->GetShader().GetUcodeDataHash(),
-                  pixel_shader ? pixel_shader->GetShader().GetUcodeDataHash() : 0, error);
+                  vertex_hash, pixel_hash, error);
     }
     return nullptr;
   }
   return pipeline;
+}
+
+namespace {
+
+std::string HexBytes(const void* data, size_t size) {
+  static constexpr char kDigits[] = "0123456789abcdef";
+  std::string text(size * 2, '0');
+  const u8* bytes = static_cast<const u8*>(data);
+  for (size_t i = 0; i < size; ++i) {
+    text[i * 2] = kDigits[bytes[i] >> 4];
+    text[i * 2 + 1] = kDigits[bytes[i] & 15];
+  }
+  return text;
+}
+
+bool ParseHexBytes(const std::string& text, void* data, size_t size) {
+  if (text.size() != size * 2) {
+    return false;
+  }
+  u8* bytes = static_cast<u8*>(data);
+  for (size_t i = 0; i < size; ++i) {
+    const unsigned long value = std::strtoul(text.substr(i * 2, 2).c_str(), nullptr, 16);
+    bytes[i] = static_cast<u8>(value);
+  }
+  return true;
+}
+
+u64 ParseHex64(const std::string& text) {
+  return std::strtoull(text.c_str(), nullptr, 16);
+}
+
+std::string LayoutText(const std::vector<u32>& key) {
+  std::string text;
+  for (size_t i = 0; i < key.size(); ++i) {
+    if (i) {
+      text += '.';
+    }
+    text += std::to_string(key[i]);
+  }
+  return text;
+}
+
+std::vector<u32> ParseLayout(const std::string& text) {
+  std::vector<u32> key;
+  std::istringstream in(text);
+  std::string part;
+  while (std::getline(in, part, '.')) {
+    key.push_back(static_cast<u32>(std::strtoul(part.c_str(), nullptr, 10)));
+  }
+  return key;
+}
+
+u64 ComputeContentHash(u64 module_key, const u32* states) {
+  u64 content[33];
+  content[0] = module_key;
+  for (u32 i = 0; i < 32; ++i) {
+    content[1 + i] = states[i];
+  }
+  return XXH3_64bits(content, sizeof(content));
+}
+
+}  // namespace
+
+u64 WebGPUPipelineCache::GetPipelineContentHash(const PipelineKey& key, u64 vertex_module_key,
+                                                u64 pixel_module_key) {
+  PipelineKey stored;
+  std::memcpy(static_cast<void*>(&stored), &key, sizeof(key));
+  stored.vertex_translation = nullptr;
+  stored.pixel_translation = nullptr;
+  const u64 data[] = {XXH3_64bits(&stored, sizeof(stored)), vertex_module_key, pixel_module_key};
+  return XXH3_64bits(data, sizeof(data));
+}
+
+void WebGPUPipelineCache::RecordRenderPipeline(
+    const PipelineKey& key, const WebGPUShader::WebGPUTranslation* vertex_shader,
+    const WebGPUShader::WebGPUTranslation* pixel_shader) {
+  if (!command_processor_.GetProvider().GetSettings().pipeline_list_record.Get() ||
+      !vertex_shader->GetModuleKey() || (pixel_shader && !pixel_shader->GetModuleKey())) {
+    return;
+  }
+  const WebGPUShader* vertex_webgpu_shader =
+      static_cast<const WebGPUShader*>(&vertex_shader->GetShader());
+  const WebGPUShader* pixel_webgpu_shader =
+      pixel_shader ? static_cast<const WebGPUShader*>(&pixel_shader->GetShader()) : nullptr;
+  PipelineKey stored;
+  std::memcpy(static_cast<void*>(&stored), &key, sizeof(key));
+  stored.vertex_translation = nullptr;
+  stored.pixel_translation = nullptr;
+  REXGPU_INFO("PIPELIST1 R {:016X} {:016X} {:016X} {:016X} {} {:08X} {:08X} {} {} {}",
+              vertex_shader->GetModuleKey(), pixel_shader ? pixel_shader->GetModuleKey() : 0,
+              vertex_webgpu_shader->GetUcodeDataHash(),
+              pixel_webgpu_shader ? pixel_webgpu_shader->GetUcodeDataHash() : 0,
+              IsPixelMemExport(pixel_shader) ? 1 : 0, GetFetchConstantMask(vertex_webgpu_shader),
+              GetFetchConstantMask(pixel_webgpu_shader),
+              LayoutText(GetTextureLayoutKey(vertex_webgpu_shader, false)),
+              LayoutText(GetTextureLayoutKey(pixel_webgpu_shader, true)),
+              HexBytes(&stored, sizeof(stored)));
+}
+
+void WebGPUPipelineCache::RecordComputePipeline(
+    const WebGPUShader::WebGPUTranslation* vertex_shader, const u32* states) {
+  if (!command_processor_.GetProvider().GetSettings().pipeline_list_record.Get() ||
+      !vertex_shader->GetModuleKey()) {
+    return;
+  }
+  const WebGPUShader* vertex_webgpu_shader =
+      static_cast<const WebGPUShader*>(&vertex_shader->GetShader());
+  REXGPU_INFO("PIPELIST1 C {:016X} {:016X} {:08X} {} {}", vertex_shader->GetModuleKey(),
+              vertex_webgpu_shader->GetUcodeDataHash(), GetFetchConstantMask(vertex_webgpu_shader),
+              LayoutText(GetTextureLayoutKey(vertex_webgpu_shader, false)),
+              HexBytes(states, sizeof(u32) * 32));
+}
+
+void WebGPUPipelineCache::LoadPipelineList() {
+  const WebGPUProvider& provider = command_processor_.GetProvider();
+  const std::string& path = provider.GetSettings().pipeline_list.Get();
+  if (path.empty()) {
+    return;
+  }
+  std::ifstream file(path);
+  if (!file) {
+    REXGPU_WARN("WebGPU: cannot read the pipeline list {}", path);
+    return;
+  }
+  u32 skipped = 0;
+  std::string line;
+  while (std::getline(file, line)) {
+    std::istringstream in(line);
+    std::string tag, kind;
+    in >> tag >> kind;
+    if (tag != "PIPELIST1") {
+      continue;
+    }
+    ListEntry entry;
+    std::memset(static_cast<void*>(&entry.key), 0, sizeof(entry.key));
+    if (kind == "R") {
+      std::string vertex_key, pixel_key, vertex_hash, pixel_hash, vertex_mask, pixel_mask,
+          vertex_layout, pixel_layout, key_bytes;
+      u32 memexport = 0;
+      in >> vertex_key >> pixel_key >> vertex_hash >> pixel_hash >> memexport >> vertex_mask >>
+          pixel_mask >> vertex_layout >> pixel_layout >> key_bytes;
+      // A list from another build (pointer size, enum values) has another key size.
+      if (!in || !ParseHexBytes(key_bytes, &entry.key, sizeof(entry.key))) {
+        ++skipped;
+        continue;
+      }
+      entry.key.vertex_translation = nullptr;
+      entry.key.pixel_translation = nullptr;
+      entry.vertex_module_key = ParseHex64(vertex_key);
+      entry.pixel_module_key = ParseHex64(pixel_key);
+      entry.vertex_hash = ParseHex64(vertex_hash);
+      entry.pixel_hash = ParseHex64(pixel_hash);
+      entry.pixel_memexport = memexport != 0;
+      entry.vertex_fetch_constants = static_cast<u32>(ParseHex64(vertex_mask));
+      entry.pixel_fetch_constants = static_cast<u32>(ParseHex64(pixel_mask));
+      entry.vertex_layout = ParseLayout(vertex_layout);
+      entry.pixel_layout = ParseLayout(pixel_layout);
+      entry.content =
+          GetPipelineContentHash(entry.key, entry.vertex_module_key, entry.pixel_module_key);
+    } else if (kind == "C") {
+      std::string vertex_key, vertex_hash, vertex_mask, vertex_layout, state_bytes;
+      in >> vertex_key >> vertex_hash >> vertex_mask >> vertex_layout >> state_bytes;
+      if (!in || !ParseHexBytes(state_bytes, entry.states, sizeof(entry.states))) {
+        ++skipped;
+        continue;
+      }
+      entry.compute = true;
+      entry.vertex_module_key = ParseHex64(vertex_key);
+      entry.vertex_hash = ParseHex64(vertex_hash);
+      entry.vertex_fetch_constants = static_cast<u32>(ParseHex64(vertex_mask));
+      entry.vertex_layout = ParseLayout(vertex_layout);
+      entry.content = ComputeContentHash(entry.vertex_module_key, entry.states);
+    } else {
+      continue;
+    }
+    if (list_queued_.emplace(entry.content, list_entries_.size()).second) {
+      list_entries_.push_back(std::move(entry));
+    }
+  }
+  REXGPU_INFO("WebGPU: {} pipelines in the pipeline list {}, {} skipped", list_entries_.size(),
+              path, skipped);
+}
+
+void WebGPUPipelineCache::StartListEntry(ListEntry& entry) {
+  const WebGPUProvider& provider = command_processor_.GetProvider();
+  const wgpu::ShaderModule vertex_module = provider.GetCachedModule(entry.vertex_module_key);
+  const TextureLayout* vertex_textures = GetTextureLayoutForKey(entry.vertex_layout);
+  if (!vertex_module || !vertex_textures) {
+    return;
+  }
+  if (entry.compute) {
+    const wgpu::BindGroupLayout layouts[] = {
+        shared_memory_compute_layout_,
+        constants_layout_,
+        vertex_textures->layout,
+    };
+    wgpu::PipelineLayoutDescriptor layout_descriptor{};
+    layout_descriptor.bindGroupLayoutCount = 3;
+    layout_descriptor.bindGroupLayouts = layouts;
+    wgpu::ComputePipelineDescriptor descriptor{};
+    descriptor.label = "xe_vertex_memexport";
+    descriptor.layout = provider.GetDevice().CreatePipelineLayout(&layout_descriptor);
+    descriptor.compute.module = vertex_module;
+    descriptor.compute.entryPoint = "main";
+    std::vector<std::string> constant_names;
+    std::vector<wgpu::ConstantEntry> constants;
+    MakeTextureStateConstants(entry.vertex_fetch_constants, entry.states, constant_names,
+                              constants);
+    descriptor.compute.constantCount = constants.size();
+    descriptor.compute.constants = constants.data();
+    list_compute_pipelines_.emplace(entry.content, StartComputePipeline(provider, descriptor));
+    list_in_flight_.emplace_back(entry.content, true);
+    ++list_pipelines_started_;
+    return;
+  }
+  const wgpu::ShaderModule pixel_module =
+      entry.pixel_module_key ? provider.GetCachedModule(entry.pixel_module_key) : nullptr;
+  const TextureLayout* pixel_textures = GetTextureLayoutForKey(entry.pixel_layout);
+  if ((entry.pixel_module_key && !pixel_module) || !pixel_textures) {
+    return;
+  }
+  ListPipeline& listed = list_pipelines_[entry.content];
+  listed.async = std::make_shared<AsyncPipeline>();
+  listed.vertex_hash = entry.vertex_hash;
+  listed.pixel_hash = entry.pixel_hash;
+  CreatePipeline(entry.key, vertex_module, entry.pixel_module_key ? &pixel_module : nullptr,
+                 entry.vertex_fetch_constants, entry.pixel_fetch_constants,
+                 GetPipelineLayout(vertex_textures, pixel_textures, entry.pixel_memexport),
+                 listed.async, listed.vertex_hash, listed.pixel_hash, &listed.future);
+  list_in_flight_.emplace_back(entry.content, false);
+  ++list_pipelines_started_;
+}
+
+void WebGPUPipelineCache::PumpPipelineList() {
+  if (list_next_ >= list_entries_.size() && list_in_flight_.empty()) {
+    return;
+  }
+  const wgpu::Instance& instance = command_processor_.GetProvider().GetInstance();
+  // Drop the finished ones and those the title took over.
+  std::erase_if(list_in_flight_, [&](const std::pair<u64, bool>& in_flight) {
+    if (in_flight.second) {
+      auto it = list_compute_pipelines_.find(in_flight.first);
+      if (it == list_compute_pipelines_.end()) {
+        return true;
+      }
+      if (!it->second.IsDone()) {
+        instance.WaitAny(it->second.GetFuture(), 0);
+      }
+      return it->second.IsDone();
+    }
+    auto it = list_pipelines_.find(in_flight.first);
+    if (it == list_pipelines_.end()) {
+      return true;
+    }
+    if (!it->second.async->done) {
+      instance.WaitAny(it->second.future, 0);
+    }
+    return it->second.async->done;
+  });
+  const size_t parallel = static_cast<size_t>(std::max<i32>(
+      1, command_processor_.GetProvider().GetSettings().pipeline_list_parallel.Get()));
+  while (list_in_flight_.size() < parallel && list_next_ < list_entries_.size()) {
+    ListEntry& entry = list_entries_[list_next_++];
+    if (entry.consumed) {
+      continue;
+    }
+    entry.consumed = true;
+    list_queued_.erase(entry.content);
+    StartListEntry(entry);
+  }
 }
 
 }  // namespace rex::gpu::webgpu

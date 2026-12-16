@@ -44,6 +44,7 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
   const u64 key_data[] = {kTranslationVersion, GetShader().GetUcodeDataHash(),
                           u64(GetShader().GetType()), GetModification()};
   const u64 cache_key = XXH3_64bits(key_data, sizeof(key_data)) | 1;
+  module_key_ = cache_key;
   wgpu::ShaderModule module = provider.CreateSPIRVModule(
       nullptr, reinterpret_cast<const u32*>(binary.data()), binary.size() / 4, true, cache_key);
   if (!module) {

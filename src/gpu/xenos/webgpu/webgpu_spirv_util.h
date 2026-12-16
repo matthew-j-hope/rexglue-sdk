@@ -52,6 +52,8 @@ wgpu::ComputePipeline CreatePrebuiltComputePipeline(const WebGPUProvider& provid
 class PendingComputePipeline {
  public:
   bool IsStarted() const { return state_ != nullptr; }
+  bool IsDone() const { return state_ && state_->done; }
+  const wgpu::Future& GetFuture() const { return future_; }
   /**
    * Waits for the creation if it is still running and returns the pipeline, once.
    *
@@ -63,6 +65,8 @@ class PendingComputePipeline {
  private:
   friend PendingComputePipeline StartPrebuiltComputePipeline(const WebGPUProvider&, const u32*,
                                                              size_t, u32, const char*);
+  friend PendingComputePipeline StartComputePipeline(const WebGPUProvider&,
+                                                     const wgpu::ComputePipelineDescriptor&);
   struct State {
     bool done = false;
     wgpu::ComputePipeline pipeline;
@@ -71,6 +75,10 @@ class PendingComputePipeline {
   std::shared_ptr<State> state_;
   wgpu::Future future_{};
 };
+
+/** Starts creating a compute pipeline in the background. */
+PendingComputePipeline StartComputePipeline(const WebGPUProvider& provider,
+                                            const wgpu::ComputePipelineDescriptor& descriptor);
 
 /** Starts CreatePrebuiltComputePipeline's work in the background. */
 PendingComputePipeline StartPrebuiltComputePipeline(const WebGPUProvider& provider,

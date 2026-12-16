@@ -32,6 +32,17 @@ class WebGPUSettings : public SettingOwner {
               "Create render pipelines in the background and skip their draws until ready. Read "
               "at each pipeline creation, so a title can turn it on once past start-up draws it "
               "must not lose (Kinect Party's Kinect start-up waits forever on a skipped one)");
+  REX_SETTING(std::string, pipeline_list, "",
+              "Pipeline list to create in the background at start-up, so the title's first use "
+              "finds them ready (tools/web/build_pipeline_list.py makes it from "
+              "pipeline_list_record logs)",
+              kInitOnly);
+  REX_SETTING(i32, pipeline_list_parallel, 4,
+              "Pipelines from the pipeline list compiling at once: Chrome's GPU process works "
+              "through creations in order: all at once held start-up for 10 s, 4 was best in Chrome",
+              Range{1, 64});
+  REX_SETTING(bool, pipeline_list_record, false,
+              "Log each new pipeline as a PIPELIST line for a pipeline list", kInitOnly);
   REX_SETTING(bool, memexport_readback_deferred, false,
               "Memexport readback: at guest sync points, deliver the readbacks that are done and "
               "leave the rest for a later one (at most 2 frames late, and all before the command "

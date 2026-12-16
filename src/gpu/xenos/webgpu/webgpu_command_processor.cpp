@@ -1664,18 +1664,21 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   texture_cache_->BeginSubmission(++texture_submission_index_);
   texture_cache_->BeginFrame();
   ++swap_count_;
+  pipeline_cache_->PumpPipelineList();
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
         "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} waiting for one, {} without a target ({} with pixel memexport), "
         "{} unsupported, {} "
-        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back in {} waits; {} pipelines; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
+        "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back in {} waits; {} pipelines ({} of {} from the list); {} shaders translated in {} ms; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
         draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_pipeline_pending_,
         draws_no_target_, draws_no_target_memexport_,
         draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,
         draws_memexport_pixel_, memexport_readbacks_, memexport_readback_flushes_,
-        pipeline_cache_->GetPipelineCount(),
+        pipeline_cache_->GetPipelineCount(), pipeline_cache_->GetListPipelinesUsed(),
+        pipeline_cache_->GetListPipelineCount(), pipeline_cache_->GetTranslationCount(),
+        pipeline_cache_->GetTranslationMicroseconds() / 1000,
         render_target_cache_->GetClearCount(), render_target_cache_->GetClearSkippedCount(),
         render_target_cache_->GetTransferCount(), render_target_cache_->GetTransferSkippedCount(),
         render_target_cache_->GetResolveCopyCount(),

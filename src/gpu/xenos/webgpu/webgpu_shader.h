@@ -42,10 +42,13 @@ class WebGPUShader : public SPIRVShader {
     const wgpu::ShaderModule& GetShaderModule() const { return shader_module_; }
     /** The error Dawn gave for the module, empty when it was accepted. */
     const std::string& GetModuleError() const { return module_error_; }
+    /** The module's WGSL cache key, 0 before GetOrCreateShaderModule. */
+    u64 GetModuleKey() const { return module_key_; }
 
    private:
     wgpu::ShaderModule shader_module_;
     bool module_attempted_ = false;
+    u64 module_key_ = 0;
     std::string module_error_;
   };
 

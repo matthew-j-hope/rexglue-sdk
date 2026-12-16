@@ -222,6 +222,13 @@ PendingComputePipeline StartPrebuiltComputePipeline(const WebGPUProvider& provid
   descriptor.label = label;
   descriptor.compute.module = module;
   descriptor.compute.entryPoint = "main";
+  return StartComputePipeline(provider, descriptor);
+}
+
+PendingComputePipeline StartComputePipeline(const WebGPUProvider& provider,
+                                            const wgpu::ComputePipelineDescriptor& descriptor) {
+  PendingComputePipeline pending;
+  pending.state_ = std::make_shared<PendingComputePipeline::State>();
   pending.future_ = provider.GetDevice().CreateComputePipelineAsync(
       &descriptor, wgpu::CallbackMode::WaitAnyOnly,
       [state = pending.state_](wgpu::CreatePipelineAsyncStatus status,

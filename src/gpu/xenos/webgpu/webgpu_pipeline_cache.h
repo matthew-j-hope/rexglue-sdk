@@ -27,6 +27,7 @@
 #include "gpu/xenos/primitive_processor.h"
 #include "gpu/xenos/webgpu/webgpu_render_target_cache.h"
 #include "gpu/xenos/webgpu/webgpu_shader.h"
+#include "gpu/xenos/webgpu/webgpu_spirv_util.h"
 
 namespace rex::gpu::webgpu {
 
@@ -128,6 +129,14 @@ class WebGPUPipelineCache {
   /** Whether the last ConfigurePipeline returned null because the pipeline is still compiling. */
   bool IsLastPipelinePending() const { return last_pipeline_pending_; }
   u32 GetPendingPipelineCount() const { return pipelines_pending_; }
+  /** Starts more pipelines from the pipeline list as earlier ones finish. Cheap when done. */
+  void PumpPipelineList();
+  /** Pipelines started from the pipeline list, and how many of them the title has used so far. */
+  u32 GetListPipelineCount() const { return list_pipelines_started_; }
+  u32 GetListPipelinesUsed() const { return list_pipelines_used_; }
+  /** Guest shaders translated so far, and the CPU time the translator took for them. */
+  u32 GetTranslationCount() const { return translations_; }
+  u64 GetTranslationMicroseconds() const { return translation_us_; }
 
  private:
   /** Render pipeline state; compared and hashed as bytes, so always zeroed first. */
@@ -165,21 +174,48 @@ class WebGPUPipelineCache {
 
   /** Writes the active texture state of each fetch constant a shader samples into states. */
   void GetTextureStates(const WebGPUShader* shader, u32* states) const;
-  /** Pipeline constants for a shader's texture states; names keeps their key strings. */
-  static void MakeTextureStateConstants(const WebGPUShader* shader, const u32* states,
+  /** The fetch constants a shader samples, one bit each; 0 without a shader. */
+  static u32 GetFetchConstantMask(const WebGPUShader* shader);
+  /** Pipeline constants for the texture states of the fetch constants in a mask; names keeps
+   * their key strings. */
+  static void MakeTextureStateConstants(u32 fetch_constant_mask, const u32* states,
                                         std::vector<std::string>& names,
                                         std::vector<wgpu::ConstantEntry>& entries);
 
-  const TextureLayout* GetTextureLayout(const WebGPUShader* shader, bool is_pixel);
+  /** Stage, sampler count, then the dimension of each texture binding. */
+  static std::vector<u32> GetTextureLayoutKey(const WebGPUShader* shader, bool is_pixel);
+  const TextureLayout* GetTextureLayout(const WebGPUShader* shader, bool is_pixel) {
+    return GetTextureLayoutForKey(GetTextureLayoutKey(shader, is_pixel));
+  }
+  const TextureLayout* GetTextureLayoutForKey(const std::vector<u32>& key);
   wgpu::PipelineLayout GetPipelineLayout(const TextureLayout* vertex_textures,
                                          const TextureLayout* pixel_textures, bool pixel_memexport);
   struct AsyncPipeline;
-  /** With async set, starts a background creation that completes into it and returns null. */
-  wgpu::RenderPipeline CreatePipeline(const PipelineKey& key,
-                                      WebGPUShader::WebGPUTranslation* vertex_shader,
-                                      WebGPUShader::WebGPUTranslation* pixel_shader,
+  /**
+   * With async set, starts a background creation that completes into it and returns null; with
+   * future_out too, the creation completes in a WaitAny on that future.
+   *
+   * @param pixel_module Null to rasterize without a pixel shader.
+   */
+  wgpu::RenderPipeline CreatePipeline(const PipelineKey& key, const wgpu::ShaderModule& vertex_module,
+                                      const wgpu::ShaderModule* pixel_module,
+                                      u32 vertex_fetch_constants, u32 pixel_fetch_constants,
                                       const wgpu::PipelineLayout& layout,
-                                      const std::shared_ptr<AsyncPipeline>& async);
+                                      const std::shared_ptr<AsyncPipeline>& async, u64 vertex_hash,
+                                      u64 pixel_hash, wgpu::Future* future_out = nullptr);
+  /** The pipeline's identity across runs: the key without its pointers, and the module keys. */
+  static u64 GetPipelineContentHash(const PipelineKey& key, u64 vertex_module_key,
+                                    u64 pixel_module_key);
+  /** Reads the pipeline_list setting's file into list_entries_. */
+  void LoadPipelineList();
+  struct ListEntry;
+  void StartListEntry(ListEntry& entry);
+  /** Logs a PIPELIST line when pipeline_list_record is set. */
+  void RecordRenderPipeline(const PipelineKey& key,
+                            const WebGPUShader::WebGPUTranslation* vertex_shader,
+                            const WebGPUShader::WebGPUTranslation* pixel_shader);
+  void RecordComputePipeline(const WebGPUShader::WebGPUTranslation* vertex_shader,
+                             const u32* states);
   bool CreateBindingResources();
 
   wgpu::BindGroupLayout shared_memory_layout_;
@@ -222,8 +258,47 @@ class WebGPUPipelineCache {
     std::shared_ptr<AsyncPipeline> async;
     u64 vertex_hash = 0;
     u64 pixel_hash = 0;
+    /** For a pipeline from the pipeline list: its creation completes in a WaitAny on this. */
+    wgpu::Future future{};
   };
   std::unordered_map<PipelineKey, Pipeline, PipelineKeyHasher, PipelineKeyEqual> pipelines_;
+  /** Pipelines from the pipeline list the title has not asked for yet, by content hash. */
+  struct ListPipeline {
+    std::shared_ptr<AsyncPipeline> async;
+    wgpu::Future future{};
+    u64 vertex_hash = 0;
+    u64 pixel_hash = 0;
+  };
+  std::unordered_map<u64, ListPipeline> list_pipelines_;
+  /** Vertex memexport compute pipelines from the list: XXH3 of the module key and states. */
+  std::unordered_map<u64, PendingComputePipeline> list_compute_pipelines_;
+  /** A pipeline of the list, in the order of first use when it was recorded. */
+  struct ListEntry {
+    bool compute = false;
+    bool consumed = false;
+    u64 content = 0;
+    PipelineKey key;
+    u64 vertex_module_key = 0;
+    u64 pixel_module_key = 0;
+    u64 vertex_hash = 0;
+    u64 pixel_hash = 0;
+    u32 vertex_fetch_constants = 0;
+    u32 pixel_fetch_constants = 0;
+    bool pixel_memexport = false;
+    std::vector<u32> vertex_layout;
+    std::vector<u32> pixel_layout;
+    u32 states[32] = {};
+  };
+  std::vector<ListEntry> list_entries_;
+  size_t list_next_ = 0;
+  /** Entries not started yet, by content hash. */
+  std::unordered_map<u64, size_t> list_queued_;
+  /** Content hashes of started list pipelines still compiling (render, compute). */
+  std::vector<std::pair<u64, bool>> list_in_flight_;
+  u32 list_pipelines_started_ = 0;
+  u32 list_pipelines_used_ = 0;
+  u32 translations_ = 0;
+  u64 translation_us_ = 0;
   u32 pipelines_failed_ = 0;
   u32 pipelines_pending_ = 0;
   bool last_pipeline_pending_ = false;
