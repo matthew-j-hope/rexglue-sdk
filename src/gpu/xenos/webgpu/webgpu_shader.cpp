@@ -40,19 +40,29 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
   // result there is as undefined on the host as on the guest.
   // The WGSL cache key: what was translated, not the SPIR-V bytes (see CreateSPIRVModule). Bump
   // kTranslationVersion when the translator's output changes, so stale cache entries miss.
-  static constexpr u64 kTranslationVersion = 2;
+  static constexpr u64 kTranslationVersion = 3;
   const u64 key_data[] = {kTranslationVersion, GetShader().GetUcodeDataHash(),
                           u64(GetShader().GetType()), GetModification()};
   const u64 cache_key = XXH3_64bits(key_data, sizeof(key_data)) | 1;
   module_key_ = cache_key;
+  bool pending = false;
   wgpu::ShaderModule module = provider.CreateSPIRVModule(
-      nullptr, reinterpret_cast<const u32*>(binary.data()), binary.size() / 4, true, cache_key);
+      nullptr, reinterpret_cast<const u32*>(binary.data()), binary.size() / 4, true, cache_key,
+      &pending);
   if (!module) {
     device.PopErrorScope(wgpu::CallbackMode::AllowSpontaneous,
                          [](wgpu::PopErrorScopeStatus, wgpu::ErrorType, wgpu::StringView) {});
-    module_error_ = "not in the WGSL cache";
+    module_pending_ = pending;
+    if (pending) {
+      // Ask again next time.
+      module_attempted_ = false;
+      module_error_ = "converting";
+    } else {
+      module_error_ = "not in the WGSL cache";
+    }
     return shader_module_;
   }
+  module_pending_ = false;
   // Don't wait for the module's validation (a GPU-process round trip per shader in the browser,
   // about 25 ms): a module the backend rejects fails its pipeline creation, which reports it. The
   // error is still logged here when it arrives.

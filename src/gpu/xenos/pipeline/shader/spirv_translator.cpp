@@ -3769,10 +3769,22 @@ void SPIRVShaderTranslator::StoreUint32ToSharedMemory(spv::Id value, spv::Id add
   };
 
   if (buffers_memexport_ != spv::NoResult) {
-    // One writable binding covering all of the shared memory.
+    // One writable binding covering the draw's export ranges, which start at the guest dword in
+    // the system constant compute_memexport_vertex_count (unused in fragment shaders otherwise).
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(
+        builder_->makeIntConstant(kSystemConstantComputeMemExportVertexCount));
+    spv::Id memexport_base_dwords = builder_->createUnaryOp(
+        spv::OpBitcast, type_int,
+        builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
+                                                         uniform_system_constants_,
+                                                         id_vector_temp_),
+                             spv::NoPrecision));
+    spv::Id memexport_index =
+        builder_->createBinOp(spv::OpISub, type_int, address_dwords_int, memexport_base_dwords);
     id_vector_temp_.clear();
     id_vector_temp_.push_back(const_int_0_);
-    id_vector_temp_.push_back(address_dwords_int);
+    id_vector_temp_.push_back(memexport_index);
     store(builder_->createAccessChain(storage_class, buffers_memexport_, id_vector_temp_));
     return;
   }

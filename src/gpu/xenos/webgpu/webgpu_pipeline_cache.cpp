@@ -92,6 +92,7 @@ void WebGPUPipelineCache::Shutdown() {
   list_compute_pipelines_.clear();
   list_entries_.clear();
   list_queued_.clear();
+  list_index_.clear();
   list_in_flight_.clear();
   list_next_ = 0;
   pipelines_.clear();
@@ -225,21 +226,29 @@ SPIRVShaderTranslator::Modification WebGPUPipelineCache::GetCurrentPixelShaderMo
 
 bool WebGPUPipelineCache::TranslateShaders(WebGPUShader::WebGPUTranslation* vertex_shader,
                                            WebGPUShader::WebGPUTranslation* pixel_shader) {
-  if (!vertex_shader->IsTranslated() && !TranslateAnalyzedShader(*vertex_shader)) {
-    return false;
-  }
-  if (!vertex_shader->IsValid() || !vertex_shader->GetShaderModule()) {
-    return false;
-  }
-  if (pixel_shader) {
-    if (!pixel_shader->IsTranslated() && !TranslateAnalyzedShader(*pixel_shader)) {
+  last_shader_pending_ = false;
+  auto ready = [this](WebGPUShader::WebGPUTranslation& translation) {
+    if (!translation.IsTranslated()) {
+      if (!TranslateAnalyzedShader(translation)) {
+        last_shader_pending_ |= translation.IsModulePending();
+        return false;
+      }
+    } else if (!translation.GetShaderModule() && translation.IsModulePending()) {
+      // Converting in the background: check whether the WGSL has arrived.
+      if (translation.GetOrCreateShaderModule(command_processor_.GetProvider())) {
+        ++modules_created_;
+      }
+    }
+    if (translation.IsModulePending()) {
+      last_shader_pending_ = true;
       return false;
     }
-    if (!pixel_shader->IsValid() || !pixel_shader->GetShaderModule()) {
-      return false;
-    }
+    return translation.IsValid() && bool(translation.GetShaderModule());
+  };
+  if (!ready(*vertex_shader)) {
+    return false;
   }
-  return true;
+  return !pixel_shader || ready(*pixel_shader);
 }
 
 bool WebGPUPipelineCache::TranslateAnalyzedShader(WebGPUShader::WebGPUTranslation& translation) {
@@ -259,7 +268,9 @@ bool WebGPUPipelineCache::TranslateAnalyzedShader(WebGPUShader::WebGPUTranslatio
     translation.DumpTranslation(dump_path, "webgpu");
   }
   if (!translation.GetOrCreateShaderModule(command_processor_.GetProvider())) {
-    ++modules_rejected_;
+    if (!translation.IsModulePending()) {
+      ++modules_rejected_;
+    }
     return false;
   }
   ++modules_created_;
@@ -772,6 +783,10 @@ wgpu::RenderPipeline WebGPUPipelineCache::ConfigurePipeline(
     }
   }
   if (first_use) {
+    if (!list_index_.empty()) {
+      FollowListEntry(GetPipelineContentHash(
+          key, vertex_shader->GetModuleKey(), pixel_shader ? pixel_shader->GetModuleKey() : 0));
+    }
     PumpPipelineList();
   }
   if (it != pipelines_.end()) {
@@ -908,6 +923,9 @@ wgpu::ComputePipeline WebGPUPipelineCache::GetMemExportComputePipeline(
   const TextureLayout* vertex_textures =
       GetTextureLayout(static_cast<const WebGPUShader*>(&vertex_shader->GetShader()), false);
   RecordComputePipeline(vertex_shader, compute_key.second.data());
+  if (!list_index_.empty()) {
+    FollowListEntry(ComputeContentHash(vertex_shader->GetModuleKey(), compute_key.second.data()));
+  }
   if (!list_queued_.empty()) {
     auto queued = list_queued_.find(
         ComputeContentHash(vertex_shader->GetModuleKey(), compute_key.second.data()));
@@ -1217,7 +1235,7 @@ void WebGPUPipelineCache::RecordRenderPipeline(
   std::memcpy(static_cast<void*>(&stored), &key, sizeof(key));
   stored.vertex_translation = nullptr;
   stored.pixel_translation = nullptr;
-  REXGPU_INFO("PIPELIST1 R {:016X} {:016X} {:016X} {:016X} {} {:08X} {:08X} {} {} {}",
+  REXGPU_INFO("PIPELIST2 R {:016X} {:016X} {:016X} {:016X} {} {:08X} {:08X} {} {} {}",
               vertex_shader->GetModuleKey(), pixel_shader ? pixel_shader->GetModuleKey() : 0,
               vertex_webgpu_shader->GetUcodeDataHash(),
               pixel_webgpu_shader ? pixel_webgpu_shader->GetUcodeDataHash() : 0,
@@ -1225,7 +1243,8 @@ void WebGPUPipelineCache::RecordRenderPipeline(
               GetFetchConstantMask(pixel_webgpu_shader),
               LayoutText(GetTextureLayoutKey(vertex_webgpu_shader, false)),
               LayoutText(GetTextureLayoutKey(pixel_webgpu_shader, true)),
-              HexBytes(&stored, sizeof(stored)));
+              HexBytes(reinterpret_cast<const u8*>(&stored) + kPortableKeyOffset,
+                       kPortableKeySize));
 }
 
 void WebGPUPipelineCache::RecordComputePipeline(
@@ -1236,7 +1255,7 @@ void WebGPUPipelineCache::RecordComputePipeline(
   }
   const WebGPUShader* vertex_webgpu_shader =
       static_cast<const WebGPUShader*>(&vertex_shader->GetShader());
-  REXGPU_INFO("PIPELIST1 C {:016X} {:016X} {:08X} {} {}", vertex_shader->GetModuleKey(),
+  REXGPU_INFO("PIPELIST2 C {:016X} {:016X} {:08X} {} {}", vertex_shader->GetModuleKey(),
               vertex_webgpu_shader->GetUcodeDataHash(), GetFetchConstantMask(vertex_webgpu_shader),
               LayoutText(GetTextureLayoutKey(vertex_webgpu_shader, false)),
               HexBytes(states, sizeof(u32) * 32));
@@ -1259,7 +1278,7 @@ void WebGPUPipelineCache::LoadPipelineList() {
     std::istringstream in(line);
     std::string tag, kind;
     in >> tag >> kind;
-    if (tag != "PIPELIST1") {
+    if (tag != "PIPELIST2") {
       continue;
     }
     ListEntry entry;
@@ -1270,8 +1289,9 @@ void WebGPUPipelineCache::LoadPipelineList() {
       u32 memexport = 0;
       in >> vertex_key >> pixel_key >> vertex_hash >> pixel_hash >> memexport >> vertex_mask >>
           pixel_mask >> vertex_layout >> pixel_layout >> key_bytes;
-      // A list from another build (pointer size, enum values) has another key size.
-      if (!in || !ParseHexBytes(key_bytes, &entry.key, sizeof(entry.key))) {
+      // A list of another key layout has another size.
+      if (!in || !ParseHexBytes(key_bytes, reinterpret_cast<u8*>(&entry.key) + kPortableKeyOffset,
+                                kPortableKeySize)) {
         ++skipped;
         continue;
       }
@@ -1305,6 +1325,7 @@ void WebGPUPipelineCache::LoadPipelineList() {
       continue;
     }
     if (list_queued_.emplace(entry.content, list_entries_.size()).second) {
+      list_index_.emplace(entry.content, list_entries_.size());
       list_entries_.push_back(std::move(entry));
     }
   }
@@ -1362,8 +1383,15 @@ void WebGPUPipelineCache::StartListEntry(ListEntry& entry) {
   ++list_pipelines_started_;
 }
 
+void WebGPUPipelineCache::FollowListEntry(u64 content) {
+  auto it = list_index_.find(content);
+  if (it != list_index_.end()) {
+    list_next_ = it->second + 1;
+  }
+}
+
 void WebGPUPipelineCache::PumpPipelineList() {
-  if (list_next_ >= list_entries_.size() && list_in_flight_.empty()) {
+  if (list_queued_.empty() && list_in_flight_.empty()) {
     return;
   }
   const wgpu::Instance& instance = command_processor_.GetProvider().GetInstance();
@@ -1390,7 +1418,11 @@ void WebGPUPipelineCache::PumpPipelineList() {
   });
   const size_t parallel = static_cast<size_t>(std::max<i32>(
       1, command_processor_.GetProvider().GetSettings().pipeline_list_parallel.Get()));
-  while (list_in_flight_.size() < parallel && list_next_ < list_entries_.size()) {
+  // list_queued_ holds exactly the entries not consumed yet, so a wrap always finds one.
+  while (list_in_flight_.size() < parallel && !list_queued_.empty()) {
+    if (list_next_ >= list_entries_.size()) {
+      list_next_ = 0;
+    }
     ListEntry& entry = list_entries_[list_next_++];
     if (entry.consumed) {
       continue;

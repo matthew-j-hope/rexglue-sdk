@@ -28,6 +28,10 @@ class WebGPUSettings : public SettingOwner {
               "Dawn backend: vulkan or d3d12 (Windows), empty for Dawn's choice",
               Allowed("", "vulkan", "d3d12"), kInitOnly);
   REX_SETTING(bool, validation, false, "Enable Dawn backend validation (slow)", kInitOnly);
+  REX_SETTING(i32, test_device_lost_at, 0,
+              "Testing: destroy the device at this swap, as if it were lost (0: never). In the "
+              "browser the page then reloads.",
+              kInitOnly);
   REX_SETTING(bool, async_pipelines, false,
               "Create render pipelines in the background and skip their draws until ready. Read "
               "at each pipeline creation, so a title can turn it on once past start-up draws it "

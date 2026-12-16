@@ -12,10 +12,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <webgpu/webgpu_cpp.h>
 
@@ -63,7 +67,13 @@ class WebGPUProvider final : public GraphicsProvider {
   const wgpu::Queue& GetQueue() const { return queue_; }
   const wgpu::Limits& GetLimits() const { return limits_; }
   const WebGPUSettings& GetSettings() const { return settings_; }
-  bool IsDeviceLost() const { return device_lost_.load(std::memory_order_acquire); }
+  bool IsDeviceLost() const { return lost_state_.lost.load(std::memory_order_acquire); }
+  /** What the device-lost callback sees. */
+  struct LostState {
+    std::atomic<bool> lost{false};
+    // Set before the provider destroys the device itself: that loss is not reported.
+    std::atomic<bool> shutting_down{false};
+  };
 
   /**
    * Waits for a future of a WaitAnyOnly callback.
@@ -97,11 +107,15 @@ class WebGPUProvider final : public GraphicsProvider {
    *        Translated guest shaders need their own key: the same translation gives different
    *        (equivalent) SPIR-V bytes on different compilers, because C++ leaves the order of
    *        evaluating function arguments, and so of emitting nested instructions, unspecified.
-   * @return Null when the module cannot be made (a cache miss with wgsl_only).
+   * In the browser with Tint (REX_TINT_WEB), a module missing from the cache is converted from the
+   * SPIR-V: on a background thread when pending is given (the call returns null and sets
+   * *pending until a later call finds the WGSL), otherwise at once.
+   *
+   * @return Null when the module cannot be made (a cache miss with wgsl_only, or still converting).
    */
   wgpu::ShaderModule CreateSPIRVModule(const char* label, const u32* code, size_t word_count,
-                                       bool allow_non_uniform_derivatives,
-                                       u64 cache_key = 0) const;
+                                       bool allow_non_uniform_derivatives, u64 cache_key = 0,
+                                       bool* pending = nullptr) const;
   /**
    * The module for a WGSL cache key, made once and then shared (CreateSPIRVModule returns the same
    * object for that key), so a pipeline created ahead of time from a pipeline list matches.
@@ -132,6 +146,9 @@ class WebGPUProvider final : public GraphicsProvider {
 
   /** Number of SPIR-V modules missing from the WGSL cache so far. */
   u64 GetWGSLCacheMissCount() const { return wgsl_cache_misses_.load(); }
+  /** Modules converted from SPIR-V at run time (browser with Tint), and failures. */
+  u64 GetWGSLConvertedCount() const { return wgsl_converted_.load(); }
+  u64 GetWGSLConvertFailedCount() const { return wgsl_convert_failed_.load(); }
 
  private:
   const WebGPUSettings& settings_;
@@ -140,7 +157,7 @@ class WebGPUProvider final : public GraphicsProvider {
   wgpu::Device device_;
   wgpu::Queue queue_;
   wgpu::Limits limits_;
-  std::atomic<bool> device_lost_{false};
+  LostState lost_state_;
 
   void LoadWGSLCache();
   // SPIR-V hash (XXH3 64) to WGSL source, loaded once.
@@ -148,6 +165,26 @@ class WebGPUProvider final : public GraphicsProvider {
   mutable std::mutex spirv_dump_mutex_;
   mutable std::unordered_map<u64, bool> spirv_dumped_;
   mutable std::atomic<u64> wgsl_cache_misses_{0};
+  mutable std::atomic<u64> wgsl_converted_{0};
+  mutable std::atomic<u64> wgsl_convert_failed_{0};
+  /** WGSL for a cache key: the shipped cache, then run-time conversions (under convert_mutex_). */
+  const std::string* FindWGSL(u64 key) const;
+#if REX_TINT_WEB
+  bool ConvertSPIRV(u64 key, const u32* code, size_t word_count) const;
+  void ConvertThread() const;
+  struct PendingConversion {
+    u64 key;
+    std::vector<u32> spirv;
+  };
+  mutable std::mutex convert_mutex_;
+  mutable std::condition_variable convert_cv_;
+  mutable std::deque<PendingConversion> convert_queue_;
+  // 1: queued or converting, 2: failed. Converted modules move to converted_.
+  mutable std::unordered_map<u64, u8> convert_state_;
+  mutable std::unordered_map<u64, std::string> converted_;
+  mutable std::thread convert_thread_;
+  mutable bool convert_stop_ = false;
+#endif
   mutable std::mutex wgsl_modules_mutex_;
   mutable std::unordered_map<u64, wgpu::ShaderModule> wgsl_modules_;
   struct CachedBindGroupLayout {

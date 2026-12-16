@@ -239,6 +239,17 @@ if (REXGLUE_GPU_WEBGPU)
             OSDependent
             OGLCompiler
   )
+  # Browser build: Tint converts guest shaders missing from the WGSL cache at run time
+  # (tools/tint_web builds the archive).
+  set(REXGLUE_TINT_WEB_DIR "" CACHE PATH "Folder with librex_tint_web.a and rex_tint_web.h (Emscripten)")
+  if (EMSCRIPTEN AND REXGLUE_TINT_WEB_DIR)
+    if (NOT EXISTS "${REXGLUE_TINT_WEB_DIR}/librex_tint_web.a")
+      message(FATAL_ERROR "REXGLUE_TINT_WEB_DIR has no librex_tint_web.a: run tools/tint_web/build.sh")
+    endif ()
+    target_include_directories(rexgpu-xenos-webgpu PRIVATE "${REXGLUE_TINT_WEB_DIR}")
+    target_compile_definitions(rexgpu-xenos-webgpu PRIVATE REX_TINT_WEB=1)
+    target_link_libraries(rexgpu-xenos-webgpu PRIVATE "${REXGLUE_TINT_WEB_DIR}/librex_tint_web.a")
+  endif ()
 endif ()
 
 if (REXGLUE_GPU_D3D12)

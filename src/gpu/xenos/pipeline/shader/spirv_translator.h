@@ -390,7 +390,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     /**
      * Fragment shader memexport stores go to a writable copy of the shared memory at binding 1
      * of the shared memory set, and binding 0 stays read-only. For WebGPU, where the vertex stage
-     * of the same pipeline cannot see a writable storage buffer.
+     * of the same pipeline cannot see a writable storage buffer. The copy covers only the draw's
+     * export ranges: element 0 is the guest dword in the system constant
+     * compute_memexport_vertex_count (otherwise unused in fragment shaders).
      */
     bool fragment_memexport_separate_binding = false;
 

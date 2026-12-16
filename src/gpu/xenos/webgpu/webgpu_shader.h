@@ -44,10 +44,16 @@ class WebGPUShader : public SPIRVShader {
     const std::string& GetModuleError() const { return module_error_; }
     /** The module's WGSL cache key, 0 before GetOrCreateShaderModule. */
     u64 GetModuleKey() const { return module_key_; }
+    /**
+     * The module is being converted from SPIR-V in the background (browser, missing from the WGSL
+     * cache): GetOrCreateShaderModule tries again on the next call.
+     */
+    bool IsModulePending() const { return module_pending_; }
 
    private:
     wgpu::ShaderModule shader_module_;
     bool module_attempted_ = false;
+    bool module_pending_ = false;
     u64 module_key_ = 0;
     std::string module_error_;
   };

@@ -389,7 +389,11 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
                          pixel_shader->GetOrCreateTranslation(pixel_shader_modification.value))
                    : nullptr;
   if (!pipeline_cache_->TranslateShaders(vertex_shader_translation, pixel_shader_translation)) {
-    ++draws_shader_failed_;
+    if (pipeline_cache_->IsLastShaderPending()) {
+      ++draws_shader_pending_;
+    } else {
+      ++draws_shader_failed_;
+    }
     return true;
   }
 
@@ -517,6 +521,20 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
     return true;
   }
 
+  // Fragment memexport stores go to a buffer that covers only this draw's ranges, from the
+  // lowest one; the shader finds its base in compute_memexport_vertex_count.
+  u32 memexport_base_dwords = 0;
+  u64 memexport_span_bytes = 0;
+  if (pixel_memexport) {
+    memexport_base_dwords = UINT32_MAX;
+    u64 end_bytes = 0;
+    for (const draw_state::MemExportRange& range : memexport_ranges_pixel) {
+      memexport_base_dwords = std::min(memexport_base_dwords, range.base_address_dwords);
+      end_bytes = std::max(end_bytes, (u64(range.base_address_dwords) << 2) + range.size_bytes);
+    }
+    memexport_span_bytes = end_bytes - (u64(memexport_base_dwords) << 2);
+    constants_inputs.compute_memexport_vertex_count = memexport_base_dwords;
+  }
   UpdateSPIRVSystemConstants(regs, constants_inputs, system_constants_);
   wgpu::BindGroup constants_bind_group;
   u32 constants_offsets[SPIRVShaderTranslator::kConstantBufferCount];
@@ -533,15 +551,15 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   if (pixel_memexport) {
     // Copy the destinations into the memexport buffer, so the bytes the draw does not write
     // survive the copy back; a fresh pass binds it.
-    if (!EnsureMemExportBuffer()) {
+    if (!EnsureMemExportBuffer(memexport_span_bytes)) {
       ++draws_memexport_pixel_skipped_;
       return true;
     }
     const wgpu::CommandEncoder& encoder = GetCommandEncoder();
     for (const draw_state::MemExportRange& range : memexport_ranges_pixel) {
       const u64 offset = u64(range.base_address_dwords) << 2;
-      encoder.CopyBufferToBuffer(shared_memory_->GetBuffer(), offset, memexport_buffer_, offset,
-                                 range.size_bytes);
+      encoder.CopyBufferToBuffer(shared_memory_->GetBuffer(), offset, memexport_buffer_,
+                                 offset - (u64(memexport_base_dwords) << 2), range.size_bytes);
     }
   }
   if (!EnsureRenderPass()) {
@@ -630,8 +648,8 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
     const wgpu::CommandEncoder& encoder = EnsureCommandEncoder();
     for (const draw_state::MemExportRange& range : memexport_ranges_pixel) {
       const u64 offset = u64(range.base_address_dwords) << 2;
-      encoder.CopyBufferToBuffer(memexport_buffer_, offset, shared_memory_->GetBuffer(), offset,
-                                 range.size_bytes);
+      encoder.CopyBufferToBuffer(memexport_buffer_, offset - (u64(memexport_base_dwords) << 2),
+                                 shared_memory_->GetBuffer(), offset, range.size_bytes);
       shared_memory_->RangeWrittenByGPU(range.base_address_dwords << 2, range.size_bytes);
     }
     ++draws_memexport_pixel_;
@@ -652,14 +670,28 @@ bool WebGPUCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, 
   return true;
 }
 
-bool WebGPUCommandProcessor::EnsureMemExportBuffer() {
-  if (memexport_buffer_) {
+bool WebGPUCommandProcessor::EnsureMemExportBuffer(u64 size_bytes) {
+  // The last dword is never copied back: robust buffer access clamps a store outside the buffer
+  // (an address outside the draw's ranges) to the last element.
+  const u64 needed = size_bytes + sizeof(u32);
+  if (memexport_buffer_ && memexport_buffer_size_ >= needed) {
     return true;
   }
-  // As large as the shared memory: memexport addresses are not rebased.
+  u64 size = 1u << 20;
+  while (size < needed) {
+    size <<= 1;
+  }
+  size = std::min(size, u64(SharedMemory::kBufferSize) + (1u << 20));
+  if (size < needed) {
+    return false;
+  }
+  // Draws recorded with the old buffer keep it alive.
+  memexport_buffer_ = nullptr;
+  shared_memory_memexport_bind_group_ = nullptr;
+  memexport_buffer_size_ = 0;
   wgpu::BufferDescriptor descriptor{};
   descriptor.label = "xe_memexport";
-  descriptor.size = SharedMemory::kBufferSize;
+  descriptor.size = size;
   descriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc |
                      wgpu::BufferUsage::CopyDst;
   memexport_buffer_ = provider_->GetDevice().CreateBuffer(&descriptor);
@@ -672,16 +704,20 @@ bool WebGPUCommandProcessor::EnsureMemExportBuffer() {
   entries[0].size = SharedMemory::kBufferSize;
   entries[1].binding = 1;
   entries[1].buffer = memexport_buffer_;
-  entries[1].size = SharedMemory::kBufferSize;
+  entries[1].size = size;
   wgpu::BindGroupDescriptor group_descriptor{};
   group_descriptor.label = "xe_shared_memory_memexport";
   group_descriptor.layout = pipeline_cache_->GetSharedMemoryMemExportLayout();
   group_descriptor.entryCount = 2;
   group_descriptor.entries = entries;
   shared_memory_memexport_bind_group_ = provider_->GetDevice().CreateBindGroup(&group_descriptor);
-  REXGPU_INFO("WebGPU: created the {} MB fragment memexport buffer",
-              SharedMemory::kBufferSize >> 20);
-  return bool(shared_memory_memexport_bind_group_);
+  if (!shared_memory_memexport_bind_group_) {
+    memexport_buffer_ = nullptr;
+    return false;
+  }
+  memexport_buffer_size_ = size;
+  REXGPU_INFO("WebGPU: fragment memexport buffer is {} KB", size >> 10);
+  return true;
 }
 
 void WebGPUCommandProcessor::IssueVertexMemExport(
@@ -1664,14 +1700,22 @@ void WebGPUCommandProcessor::IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_widt
   texture_cache_->BeginSubmission(++texture_submission_index_);
   texture_cache_->BeginFrame();
   ++swap_count_;
+  if (const i32 lose_at = provider_->GetSettings().test_device_lost_at.Get();
+      lose_at > 0 && swap_count_ == u64(lose_at)) {
+    REXGPU_WARN("WebGPU: destroying the device at swap {} (gpu.webgpu.test_device_lost_at)",
+                swap_count_);
+    provider_->GetDevice().Destroy();
+  }
   pipeline_cache_->PumpPipelineList();
   if (swap_count_ % 600 == 0) {
     REXGPU_INFO(
-        "WebGPU: {} draws, {} with rejected shaders, {} without a pipeline, {} waiting for one, {} without a target ({} with pixel memexport), "
+        "WebGPU: {} draws, {} with rejected shaders, {} waiting for a converted shader ({} converted, {} failed), {} without a pipeline, {} waiting for one, {} without a target ({} with pixel memexport), "
         "{} unsupported, {} "
         "with memexport skipped, {} pixel skipped; {} vertex and {} pixel memexport, {} read back in {} waits; {} pipelines ({} of {} from the list); {} shaders translated in {} ms; {} clears, {} skipped; {} transfers, {} skipped; {} resolve copies, {} skipped; "
         "{} texture loads, {} failed; last resolve source {}x{} format {} samples {}",
-        draws_ready_, draws_shader_failed_, draws_pipeline_failed_, draws_pipeline_pending_,
+        draws_ready_, draws_shader_failed_, draws_shader_pending_,
+        provider_->GetWGSLConvertedCount(), provider_->GetWGSLConvertFailedCount(),
+        draws_pipeline_failed_, draws_pipeline_pending_,
         draws_no_target_, draws_no_target_memexport_,
         draws_unsupported_,
         draws_memexport_skipped_, draws_memexport_pixel_skipped_, draws_memexport_vertex_,

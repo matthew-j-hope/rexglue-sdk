@@ -113,7 +113,8 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   const wgpu::CommandEncoder& EnsureCommandEncoder();
   /** Opens a render pass for the render targets of the last update, unless it is open. */
   bool EnsureRenderPass();
-  bool EnsureMemExportBuffer();
+  /** Makes the fragment memexport buffer hold at least size_bytes plus a guard dword. */
+  bool EnsureMemExportBuffer(u64 size_bytes);
   /**
    * Records copies of memexport destinations from the shared memory buffer to a readback buffer
    * (the title reads some results, such as Kinect depth, on the CPU). They reach guest memory in
@@ -244,6 +245,7 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   wgpu::BindGroup shared_memory_compute_bind_group_;
   /** Fragment memexport target, as large as the shared memory, created on first use. */
   wgpu::Buffer memexport_buffer_;
+  u64 memexport_buffer_size_ = 0;
   wgpu::BindGroup shared_memory_memexport_bind_group_;
 
   SPIRVShaderTranslator::SystemConstants system_constants_;
@@ -288,6 +290,8 @@ class WebGPUCommandProcessor final : public CommandProcessor {
   // Of those, draws whose pixel shader writes memory (memexport), which are lost.
   u64 draws_no_target_memexport_ = 0;
   u64 draws_shader_failed_ = 0;
+  // Skipped while a shader module converts in the background (browser WGSL cache miss).
+  u64 draws_shader_pending_ = 0;
   u64 draws_unsupported_ = 0;
   u64 draws_memexport_skipped_ = 0;
   u64 draws_memexport_pixel_skipped_ = 0;

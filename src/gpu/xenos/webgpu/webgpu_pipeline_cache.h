@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <map>
@@ -128,6 +129,8 @@ class WebGPUPipelineCache {
   u32 GetPipelineCount() const { return static_cast<u32>(pipelines_.size()); }
   /** Whether the last ConfigurePipeline returned null because the pipeline is still compiling. */
   bool IsLastPipelinePending() const { return last_pipeline_pending_; }
+  /** Whether the last TranslateShaders failed only because a module is still converting. */
+  bool IsLastShaderPending() const { return last_shader_pending_; }
   u32 GetPendingPipelineCount() const { return pipelines_pending_; }
   /** Starts more pipelines from the pipeline list as earlier ones finish. Cheap when done. */
   void PumpPipelineList();
@@ -171,6 +174,13 @@ class WebGPUPipelineCache {
     /** Specialization of each fetch constant the shaders sample (TextureStateValue), else 0. */
     u32 texture_states[32];
   };
+  // Pipeline lists hold the key without its two translation pointers: the rest is 4-byte fields
+  // with the same values in the native and the wasm build (one webgpu.h), so a list recorded
+  // natively (tools/web/Tour-Activities.ps1) works in the browser.
+  static constexpr size_t kPortableKeyOffset = offsetof(PipelineKey, depth_and_color_used);
+  static constexpr size_t kPortableKeySize = sizeof(PipelineKey) - kPortableKeyOffset;
+  static_assert(kPortableKeySize == 92 * sizeof(u32),
+                "the pipeline key changed: update the pipeline list format and re-record");
 
   /** Writes the active texture state of each fetch constant a shader samples into states. */
   void GetTextureStates(const WebGPUShader* shader, u32* states) const;
@@ -290,7 +300,15 @@ class WebGPUPipelineCache {
     u32 states[32] = {};
   };
   std::vector<ListEntry> list_entries_;
+  /**
+   * Where the background creation continues: after the entry the title last asked for, so the
+   * pipelines recorded next to it (the rest of that scene or activity) come first; wraps around.
+   */
   size_t list_next_ = 0;
+  /** Every entry's index, by content hash. */
+  std::unordered_map<u64, size_t> list_index_;
+  /** Continues the background creation after the listed pipeline the title has just asked for. */
+  void FollowListEntry(u64 content);
   /** Entries not started yet, by content hash. */
   std::unordered_map<u64, size_t> list_queued_;
   /** Content hashes of started list pipelines still compiling (render, compute). */
@@ -302,6 +320,7 @@ class WebGPUPipelineCache {
   u32 pipelines_failed_ = 0;
   u32 pipelines_pending_ = 0;
   bool last_pipeline_pending_ = false;
+  bool last_shader_pending_ = false;
 
  private:
   bool TranslateAnalyzedShader(WebGPUShader::WebGPUTranslation& translation);

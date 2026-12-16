@@ -11,6 +11,7 @@
 #include "gpu/xenos/host/webgpu/webgpu_provider.h"
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <span>
 #include <string>
@@ -29,6 +30,12 @@
 #include <rex/logging/log_category.h>
 #include <rex/platform.h>
 
+#if REX_PLATFORM_EMSCRIPTEN
+#include <emscripten/em_asm.h>
+#endif
+#if REX_TINT_WEB
+#include <rex_tint_web.h>
+#endif
 #if !REX_PLATFORM_EMSCRIPTEN
 #include <dawn/native/DawnNative.h>
 #endif
@@ -83,13 +90,30 @@ const char* BackendName(wgpu::BackendType type) {
 }
 
 void OnDeviceLost(const wgpu::Device&, wgpu::DeviceLostReason reason, wgpu::StringView message,
-                  std::atomic<bool>* lost) {
-  lost->store(true, std::memory_order_release);
-  if (reason == wgpu::DeviceLostReason::Destroyed ||
-      reason == wgpu::DeviceLostReason::CallbackCancelled) {
+                  WebGPUProvider::LostState* state) {
+  state->lost.store(true, std::memory_order_release);
+  // Destroyed is reported too unless the provider destroyed the device on shutdown: the
+  // test_device_lost_at setting destroys it to stand in for a real loss.
+  if (reason == wgpu::DeviceLostReason::CallbackCancelled ||
+      (reason == wgpu::DeviceLostReason::Destroyed &&
+       state->shutting_down.load(std::memory_order_acquire))) {
     return;
   }
   REXGPU_ERROR("WebGPU: device lost ({}): {}", static_cast<u32>(reason), ToStringView(message));
+#if REX_PLATFORM_EMSCRIPTEN
+  // Nothing rebuilds the GPU state: tell the page ({rexDeviceLost: message}), which reloads.
+  const std::string text(ToStringView(message));
+  EM_ASM(
+      {
+        const message = UTF8ToString($0);
+        if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope) {
+          postMessage({rexDeviceLost : message});
+        } else {
+          dispatchEvent(new CustomEvent("rexdevicelost", {detail : message}));
+        }
+      },
+      text.c_str());
+#endif
 }
 
 void OnUncapturedError(const wgpu::Device&, wgpu::ErrorType type, wgpu::StringView message,
@@ -108,7 +132,18 @@ std::atomic<u32> uncaptured_error_count{0};
 }  // namespace
 
 WebGPUProvider::~WebGPUProvider() {
+#if REX_TINT_WEB
+  {
+    std::lock_guard<std::mutex> lock(convert_mutex_);
+    convert_stop_ = true;
+  }
+  convert_cv_.notify_all();
+  if (convert_thread_.joinable()) {
+    convert_thread_.join();
+  }
+#endif
   if (device_) {
+    lost_state_.shutting_down.store(true, std::memory_order_release);
     WaitForIdle();
     device_.Destroy();
   }
@@ -265,7 +300,7 @@ bool WebGPUProvider::InitializeDevice() {
   device_descriptor.requiredFeatures = features.data();
   device_descriptor.requiredLimits = &required_limits;
   device_descriptor.SetDeviceLostCallback(wgpu::CallbackMode::AllowSpontaneous, OnDeviceLost,
-                                          &provider->device_lost_);
+                                          &provider->lost_state_);
   device_descriptor.SetUncapturedErrorCallback(OnUncapturedError, &uncaptured_error_count);
 #if !REX_PLATFORM_EMSCRIPTEN
   std::vector<const char*> enabled_toggles = {"allow_unsafe_apis"};
@@ -454,7 +489,7 @@ void WebGPUProvider::LoadWGSLCache() {
 wgpu::ShaderModule WebGPUProvider::CreateSPIRVModule(const char* label, const u32* code,
                                                      size_t word_count,
                                                      bool allow_non_uniform_derivatives,
-                                                     u64 cache_key) const {
+                                                     u64 cache_key, bool* pending) const {
   const u64 hash = cache_key ? cache_key : XXH3_64bits(code, word_count * sizeof(u32));
   const std::string& dump = settings_.spirv_dump.Get();
   if (!dump.empty()) {
@@ -469,14 +504,42 @@ wgpu::ShaderModule WebGPUProvider::CreateSPIRVModule(const char* label, const u3
       }
     }
   }
-  if (wgsl_cache_.count(hash)) {
+  if (FindWGSL(hash)) {
     return GetCachedModule(hash, label);
   }
+#if REX_TINT_WEB
+  // Convert with Tint: in the background for guest shaders (their draws are skipped meanwhile,
+  // never stalled), at once for the backend's own shaders.
+  if (pending) {
+    std::lock_guard<std::mutex> lock(convert_mutex_);
+    auto [state, inserted] = convert_state_.emplace(hash, u8(1));
+    if (inserted) {
+      ++wgsl_cache_misses_;
+      REXGPU_WARN("WebGPU: shader module {:016X} is not in the WGSL cache, converting it", hash);
+      convert_queue_.push_back({hash, std::vector<u32>(code, code + word_count)});
+      if (!convert_thread_.joinable()) {
+        convert_thread_ = std::thread([this] { ConvertThread(); });
+      }
+      convert_cv_.notify_one();
+    }
+    *pending = state->second == 1;
+    return nullptr;
+  }
+  ++wgsl_cache_misses_;
+  REXGPU_WARN("WebGPU: shader module {} ({:016X}) is not in the WGSL cache, converting it",
+              label ? label : "", hash);
+  if (ConvertSPIRV(hash, code, word_count)) {
+    return GetCachedModule(hash, label);
+  }
+  return nullptr;
+#else
+  (void)pending;  // Without Tint here, a miss is either SPIR-V for Dawn or no module at all.
   if (!wgsl_cache_.empty() || settings_.wgsl_only.Get()) {
     ++wgsl_cache_misses_;
     REXGPU_WARN("WebGPU: shader module {} ({:016X}) is not in the WGSL cache", label ? label : "",
                 hash);
   }
+#endif
 #if REX_PLATFORM_EMSCRIPTEN
   return nullptr;
 #else
@@ -498,15 +561,70 @@ wgpu::ShaderModule WebGPUProvider::CreateSPIRVModule(const char* label, const u3
 #endif
 }
 
-wgpu::ShaderModule WebGPUProvider::GetCachedModule(u64 key, const char* label) const {
+const std::string* WebGPUProvider::FindWGSL(u64 key) const {
   auto source = wgsl_cache_.find(key);
-  if (source == wgsl_cache_.end()) {
+  if (source != wgsl_cache_.end()) {
+    return &source->second;
+  }
+#if REX_TINT_WEB
+  // Entries are never removed, so the string stays where it is.
+  std::lock_guard<std::mutex> lock(convert_mutex_);
+  auto converted = converted_.find(key);
+  if (converted != converted_.end()) {
+    return &converted->second;
+  }
+#endif
+  return nullptr;
+}
+
+#if REX_TINT_WEB
+bool WebGPUProvider::ConvertSPIRV(u64 key, const u32* code, size_t word_count) const {
+  std::string wgsl, error;
+  const auto started = std::chrono::steady_clock::now();
+  const bool converted = tint_web::SpirvToWgsl(code, word_count, wgsl, error);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - started)
+                      .count();
+  std::lock_guard<std::mutex> lock(convert_mutex_);
+  if (!converted) {
+    ++wgsl_convert_failed_;
+    convert_state_[key] = 2;
+    REXGPU_ERROR("WebGPU: converting shader module {:016X} failed: {}", key, error);
+    return false;
+  }
+  ++wgsl_converted_;
+  converted_.emplace(key, std::move(wgsl));
+  convert_state_.erase(key);
+  REXGPU_INFO("WebGPU: converted shader module {:016X} in {} ms", key, ms);
+  return true;
+}
+
+void WebGPUProvider::ConvertThread() const {
+  for (;;) {
+    PendingConversion conversion;
+    {
+      std::unique_lock<std::mutex> lock(convert_mutex_);
+      convert_cv_.wait(lock, [this] { return convert_stop_ || !convert_queue_.empty(); });
+      if (convert_stop_) {
+        return;
+      }
+      conversion = std::move(convert_queue_.front());
+      convert_queue_.pop_front();
+    }
+    ConvertSPIRV(conversion.key, conversion.spirv.data(), conversion.spirv.size());
+  }
+}
+#endif
+
+wgpu::ShaderModule WebGPUProvider::GetCachedModule(u64 key, const char* label) const {
+  const std::string* source = FindWGSL(key);
+  if (!source) {
     return nullptr;
   }
   std::lock_guard<std::mutex> lock(wgsl_modules_mutex_);
   wgpu::ShaderModule& module = wgsl_modules_[key];
   if (!module) {
-    module = CreateWGSLModule(label, source->second.c_str());
+    module = CreateWGSLModule(label, source->c_str());
   }
   return module;
 }
