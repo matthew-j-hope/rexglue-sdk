@@ -160,6 +160,16 @@ WebGPUTextureCache::~WebGPUTextureCache() {
 
 bool WebGPUTextureCache::Initialize() {
   InitializeHostFormats();
+  // Compile them all in the background now (in parallel in the browser's GPU process, about
+  // 0.4 s each there) rather than one at a time on first use.
+  const WebGPUProvider& provider = command_processor_.GetProvider();
+  static const std::array<LoadShaderCode, kLoadShaderCount> kCode = GetLoadShaderCode();
+  for (size_t i = 0; i < kLoadShaderCount; ++i) {
+    if (kCode[i].code) {
+      load_pipelines_pending_[i] = StartPrebuiltComputePipeline(
+          provider, kCode[i].code, kCode[i].size_bytes, kLoadConstantsGroup, kCode[i].name);
+    }
+  }
   return true;
 }
 
@@ -484,8 +494,10 @@ wgpu::ComputePipeline WebGPUTextureCache::GetLoadPipeline(LoadShaderIndex index)
   }
   std::string error;
   load_pipelines_[index] =
-      CreatePrebuiltComputePipeline(command_processor_.GetProvider(), code.code, code.size_bytes,
-                                    kLoadConstantsGroup, code.name, error);
+      load_pipelines_pending_[index].IsStarted()
+          ? load_pipelines_pending_[index].Take(command_processor_.GetProvider(), error)
+          : CreatePrebuiltComputePipeline(command_processor_.GetProvider(), code.code,
+                                          code.size_bytes, kLoadConstantsGroup, code.name, error);
   if (!load_pipelines_[index]) {
     load_pipeline_failed_[index] = true;
     REXGPU_ERROR("WebGPU: texture load shader {} rejected: {}", code.name, error);

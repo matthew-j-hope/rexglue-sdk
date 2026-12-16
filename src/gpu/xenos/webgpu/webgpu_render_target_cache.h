@@ -21,6 +21,7 @@
 #include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/pipeline/texture/cache.h"
 #include "gpu/xenos/pipeline/render_target/cache.h"
+#include "gpu/xenos/webgpu/webgpu_spirv_util.h"
 
 namespace rex::gpu::webgpu {
 
@@ -184,6 +185,9 @@ class WebGPURenderTargetCache final : public RenderTargetCache {
       resolve_copy_pipelines_{};
   std::array<bool, size_t(draw_state::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipeline_failed_{};
+  // Started by Initialize, taken by GetResolveCopyPipeline.
+  std::array<PendingComputePipeline, size_t(draw_state::ResolveCopyShaderIndex::kCount)>
+      resolve_copy_pipelines_pending_{};
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
   // The transfers of a PerformTransfers call whose sources were dumped.
   std::vector<const Transfer*> transfers_dumped_;

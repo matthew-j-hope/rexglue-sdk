@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,5 +43,38 @@ wgpu::ComputePipeline CreatePrebuiltComputePipeline(const WebGPUProvider& provid
                                                     const u32* code, size_t size_bytes,
                                                     u32 constants_group, const char* label,
                                                     std::string& error_out);
+
+/**
+ * A prebuilt compute pipeline created in the background (StartPrebuiltComputePipeline). In the
+ * browser each creation takes a GPU-process round trip of about 0.4 s; starting them all when a
+ * cache initializes lets them compile in parallel before the title first needs them.
+ */
+class PendingComputePipeline {
+ public:
+  bool IsStarted() const { return state_ != nullptr; }
+  /**
+   * Waits for the creation if it is still running and returns the pipeline, once.
+   *
+   * @param error_out Receives the reason when the shader is rejected.
+   * @return Null on failure.
+   */
+  wgpu::ComputePipeline Take(const WebGPUProvider& provider, std::string& error_out);
+
+ private:
+  friend PendingComputePipeline StartPrebuiltComputePipeline(const WebGPUProvider&, const u32*,
+                                                             size_t, u32, const char*);
+  struct State {
+    bool done = false;
+    wgpu::ComputePipeline pipeline;
+    std::string error;
+  };
+  std::shared_ptr<State> state_;
+  wgpu::Future future_{};
+};
+
+/** Starts CreatePrebuiltComputePipeline's work in the background. */
+PendingComputePipeline StartPrebuiltComputePipeline(const WebGPUProvider& provider,
+                                                    const u32* code, size_t size_bytes,
+                                                    u32 constants_group, const char* label);
 
 }  // namespace rex::gpu::webgpu

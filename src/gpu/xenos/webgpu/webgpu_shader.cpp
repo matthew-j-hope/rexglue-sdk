@@ -10,6 +10,8 @@
 
 #include "gpu/xenos/webgpu/webgpu_shader.h"
 
+#include <string_view>
+
 #include <xxhash.h>
 
 #include <rex/logging/log_category.h>
@@ -29,9 +31,9 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
     module_error_ = "no SPIR-V";
     return shader_module_;
   }
-  // Parse errors come back in the compilation info; errors of the backend compile (Tint's output
-  // rejected by the driver's SPIR-V or HLSL compiler) only reach an error scope. The present
-  // thread uses the device too, so an error of its own could land here: harmless.
+  // Parse and backend-compile errors (Tint's output rejected by the driver's SPIR-V or HLSL
+  // compiler) reach this error scope. The present thread uses the device too, so an error of its
+  // own could land here: harmless, it is only logged.
   const wgpu::Device& device = provider.GetDevice();
   device.PushErrorScope(wgpu::ErrorFilter::Validation);
   // Guest shaders take derivatives (texture LOD) in control flow WGSL cannot prove uniform; the
@@ -50,44 +52,23 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
     module_error_ = "not in the WGSL cache";
     return shader_module_;
   }
-  std::string scope_error;
-  provider.Wait(device.PopErrorScope(
-      wgpu::CallbackMode::WaitAnyOnly,
-      [&scope_error](wgpu::PopErrorScopeStatus, wgpu::ErrorType type, wgpu::StringView message) {
-        if (type != wgpu::ErrorType::NoError) {
-          scope_error.assign(message.data, message.length);
-          if (scope_error.empty()) {
-            scope_error = "unknown error";
-          }
-        }
-      }));
-  provider.Wait(module.GetCompilationInfo(
-      wgpu::CallbackMode::WaitAnyOnly,
-      [this](wgpu::CompilationInfoRequestStatus status, const wgpu::CompilationInfo* info) {
-        if (status != wgpu::CompilationInfoRequestStatus::Success || !info) {
-          module_error_ = "no compilation info";
-          return;
-        }
-        for (size_t i = 0; i < info->messageCount; ++i) {
-          const wgpu::CompilationMessage& message = info->messages[i];
-          if (message.type == wgpu::CompilationMessageType::Error) {
-            if (!module_error_.empty()) {
-              module_error_ += "; ";
-            }
-            module_error_.append(message.message.data, message.message.length);
-          }
-        }
-      }));
-  if (module_error_.empty() && !scope_error.empty()) {
-    module_error_ = std::move(scope_error);
-  }
+  // Don't wait for the module's validation (a GPU-process round trip per shader in the browser,
+  // about 25 ms): a module the backend rejects fails its pipeline creation, which reports it. The
+  // error is still logged here when it arrives.
   const Shader& shader = GetShader();
-  if (!module_error_.empty()) {
-    REXGPU_WARN("WebGPU: {} shader {:016X} (modification {:016X}) rejected: {}",
-                shader.GetType() == xenos::ShaderType::kVertex ? "vertex" : "pixel",
-                shader.GetUcodeDataHash(), GetModification(), module_error_);
-    return shader_module_;
-  }
+  const bool vertex = shader.GetType() == xenos::ShaderType::kVertex;
+  const u64 hash = shader.GetUcodeDataHash();
+  const u64 modification = GetModification();
+  device.PopErrorScope(
+      wgpu::CallbackMode::AllowProcessEvents,
+      [vertex, hash, modification](wgpu::PopErrorScopeStatus, wgpu::ErrorType type,
+                                   wgpu::StringView message) {
+        if (type != wgpu::ErrorType::NoError) {
+          REXGPU_WARN("WebGPU: {} shader {:016X} (modification {:016X}) rejected: {}",
+                      vertex ? "vertex" : "pixel", hash, modification,
+                      std::string_view(message.data, message.length));
+        }
+      });
   shader_module_ = std::move(module);
   return shader_module_;
 }

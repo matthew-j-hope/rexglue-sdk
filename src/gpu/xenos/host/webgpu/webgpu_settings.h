@@ -29,10 +29,9 @@ class WebGPUSettings : public SettingOwner {
               Allowed("", "vulkan", "d3d12"), kInitOnly);
   REX_SETTING(bool, validation, false, "Enable Dawn backend validation (slow)", kInitOnly);
   REX_SETTING(bool, async_pipelines, false,
-              "Create render pipelines in the background and skip their draws until ready. Off by "
-              "default: with D3D12's FXC (about 10 s per pipeline here) the skipped draws leave the "
-              "title's Kinect start-up waiting forever",
-              kInitOnly);
+              "Create render pipelines in the background and skip their draws until ready. Read "
+              "at each pipeline creation, so a title can turn it on once past start-up draws it "
+              "must not lose (Kinect Party's Kinect start-up waits forever on a skipped one)");
   REX_SETTING(bool, memexport_readback_deferred, false,
               "Memexport readback: at guest sync points, deliver the readbacks that are done and "
               "leave the rest for a later one (at most 2 frames late, and all before the command "

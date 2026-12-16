@@ -19,6 +19,7 @@
 
 #include "gpu/xenos/pipeline/shader/spirv.h"
 #include "gpu/xenos/pipeline/texture/cache.h"
+#include "gpu/xenos/webgpu/webgpu_spirv_util.h"
 
 namespace rex::gpu::webgpu {
 
@@ -162,6 +163,8 @@ class WebGPUTextureCache final : public TextureCache {
   // commands run in queue order, and Dawn would zero-fill every new buffer.
   std::array<wgpu::Buffer, 3> load_scratch_buffers_;
   std::array<bool, kLoadShaderCount> load_pipeline_failed_{};
+  // Started by Initialize, taken by GetLoadPipeline.
+  std::array<PendingComputePipeline, kLoadShaderCount> load_pipelines_pending_{};
 
   std::unordered_map<u32, wgpu::Sampler> samplers_;
 

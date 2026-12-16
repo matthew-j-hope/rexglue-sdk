@@ -201,4 +201,61 @@ wgpu::ComputePipeline CreatePrebuiltComputePipeline(const WebGPUProvider& provid
   return error_out.empty() ? pipeline : nullptr;
 }
 
+PendingComputePipeline StartPrebuiltComputePipeline(const WebGPUProvider& provider,
+                                                    const u32* code, size_t size_bytes,
+                                                    u32 constants_group, const char* label) {
+  PendingComputePipeline pending;
+  pending.state_ = std::make_shared<PendingComputePipeline::State>();
+  std::vector<u32> spirv(code, code + size_bytes / sizeof(u32));
+  if (!SPIRVPushConstantsToUniformBuffer(spirv, constants_group, 0)) {
+    pending.state_->error = "malformed SPIR-V";
+    pending.state_->done = true;
+    return pending;
+  }
+  wgpu::ShaderModule module = provider.CreateSPIRVModule(label, spirv.data(), spirv.size(), false);
+  if (!module) {
+    pending.state_->error = "not in the WGSL cache";
+    pending.state_->done = true;
+    return pending;
+  }
+  wgpu::ComputePipelineDescriptor descriptor{};
+  descriptor.label = label;
+  descriptor.compute.module = module;
+  descriptor.compute.entryPoint = "main";
+  pending.future_ = provider.GetDevice().CreateComputePipelineAsync(
+      &descriptor, wgpu::CallbackMode::WaitAnyOnly,
+      [state = pending.state_](wgpu::CreatePipelineAsyncStatus status,
+                               wgpu::ComputePipeline result, wgpu::StringView message) {
+        if (status == wgpu::CreatePipelineAsyncStatus::Success) {
+          state->pipeline = std::move(result);
+        } else {
+          state->error.assign(message.data, message.length);
+          if (state->error.empty()) {
+            state->error = "creation failed";
+          }
+        }
+        state->done = true;
+      });
+  return pending;
+}
+
+wgpu::ComputePipeline PendingComputePipeline::Take(const WebGPUProvider& provider,
+                                                   std::string& error_out) {
+  error_out.clear();
+  if (!state_) {
+    error_out = "not started";
+    return nullptr;
+  }
+  if (!state_->done) {
+    provider.Wait(future_);
+  }
+  std::shared_ptr<State> state = std::move(state_);
+  if (!state->done) {
+    error_out = "the creation did not complete";
+    return nullptr;
+  }
+  error_out = std::move(state->error);
+  return error_out.empty() ? std::move(state->pipeline) : nullptr;
+}
+
 }  // namespace rex::gpu::webgpu

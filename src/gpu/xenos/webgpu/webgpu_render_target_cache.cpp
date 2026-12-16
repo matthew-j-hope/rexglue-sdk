@@ -112,6 +112,13 @@ bool WebGPURenderTargetCache::Initialize() {
   REXGPU_INFO("WebGPU: gamma render targets as {}",
               gamma_as_unorm16_ ? "linear RGBA16Unorm" : "gamma RGBA8Unorm");
   InitializeCommon();
+  // Compile them in the background now rather than one at a time on first use.
+  for (size_t i = 0; i < std::size(kResolveCopyShaders); ++i) {
+    resolve_copy_pipelines_pending_[i] = StartPrebuiltComputePipeline(
+        command_processor_.GetProvider(), kResolveCopyShaders[i].code,
+        kResolveCopyShaders[i].size_bytes, kResolveCopyConstantsGroup,
+        draw_state::kResolveCopyShaderInfo[i].debug_name);
+  }
 
   // A triangle covering the target; the scissor limits it to the rectangle. Color comes from the
   // blend constant (factor Constant on an output of 1), depth from the viewport depth range and
@@ -619,8 +626,10 @@ wgpu::ComputePipeline WebGPURenderTargetCache::GetResolveCopyPipeline(
   const char* name = draw_state::kResolveCopyShaderInfo[i].debug_name;
   std::string error;
   wgpu::ComputePipeline pipeline =
-      CreatePrebuiltComputePipeline(command_processor_.GetProvider(), code.code, code.size_bytes,
-                                    kResolveCopyConstantsGroup, name, error);
+      resolve_copy_pipelines_pending_[i].IsStarted()
+          ? resolve_copy_pipelines_pending_[i].Take(command_processor_.GetProvider(), error)
+          : CreatePrebuiltComputePipeline(command_processor_.GetProvider(), code.code,
+                                          code.size_bytes, kResolveCopyConstantsGroup, name, error);
   if (!pipeline) {
     REXGPU_ERROR("WebGPU: resolve shader {} rejected: {}", name, error);
     resolve_copy_pipeline_failed_[i] = true;
