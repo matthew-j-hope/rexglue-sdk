@@ -2667,7 +2667,8 @@ void SPIRVShaderTranslator::StartFragmentShaderBeforeMain() {
   bool memexport_resolution_scaled = GetCurrentShader().GetMemExportEMWritten() &&
                                      (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
   if (edram_fragment_shader_interlock_ || param_gen_needed || memexport_resolution_scaled ||
-      float24_depth_from_fragment_coordinates || alpha_to_coverage_possible) {
+      float24_depth_from_fragment_coordinates || alpha_to_coverage_possible ||
+      IsFragmentMemExportRegisterZeroPerPixel()) {
     input_fragment_coordinates_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
                                                            type_float4, "gl_FragCoord");
     builder_->addDecoration(input_fragment_coordinates_, spv::DecorationBuiltIn,
@@ -2903,6 +2904,28 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
 
   u32 param_gen_interpolator = GetPSParamGenInterpolator();
 
+  // 0 in practice (the fragment coordinates are never negative), but not uniform to the backend
+  // compiler (see IsFragmentMemExportRegisterZeroPerPixel).
+  spv::Id register_zero = const_float4_0;
+  if (IsFragmentMemExportRegisterZeroPerPixel()) {
+    REX_ASSERT(input_fragment_coordinates_ != spv::NoResult);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(const_int_0_);
+    spv::Id zero = builder_->createTriOp(
+        spv::OpSelect, type_float,
+        builder_->createBinOp(
+            spv::OpFOrdLessThan, type_bool,
+            builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
+                                            id_vector_temp_),
+                spv::NoPrecision),
+            const_float_0),
+        const_float_1, const_float_0);
+    id_vector_temp_.clear();
+    id_vector_temp_.insert(id_vector_temp_.end(), 4, zero);
+    register_zero = builder_->createCompositeConstruct(type_float4, id_vector_temp_);
+  }
+
   u32 interpolator_mask = GetModificationInterpolatorMask();
   for (u32 i = 0; i < GetRegisterCount(); ++i) {
     if (i == param_gen_interpolator) {
@@ -2913,7 +2936,7 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
     builder_->createStore(
         (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i)))
             ? builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision)
-            : const_float4_0,
+            : register_zero,
         builder_->createAccessChain(spv::StorageClassFunction, var_main_registers_,
                                     id_vector_temp_));
   }

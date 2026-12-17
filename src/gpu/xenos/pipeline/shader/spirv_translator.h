@@ -643,6 +643,19 @@ class SPIRVShaderTranslator : public ShaderTranslator {
    */
   u32 GetPSParamGenInterpolator() const;
 
+  /**
+   * Whether the registers of a fragment shader with memexport start from a zero taken from the
+   * fragment coordinates instead of a constant (WebGPU only). Without interpolators and
+   * PsParamGen, such a shader computes the same values and export addresses in every invocation,
+   * and creating its pipeline makes the Intel Xe (gen 12) D3D12 driver remove the device
+   * (DXGI_ERROR_DRIVER_INTERNAL_ERROR); a zero that may differ per pixel avoids that.
+   */
+  bool IsFragmentMemExportRegisterZeroPerPixel() const {
+    return features_.fragment_memexport_separate_binding && IsPixelShader() &&
+           GetCurrentShader().GetMemExportEMWritten() && !GetModificationInterpolatorMask() &&
+           GetPSParamGenInterpolator() == UINT32_MAX;
+  }
+
   /** Starts a new block when the last instruction, such as OpBranch, terminated the current one. */
   void StartNewBlockIfTerminated();
 

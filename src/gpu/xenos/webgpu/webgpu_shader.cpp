@@ -41,7 +41,15 @@ const wgpu::ShaderModule& WebGPUShader::WebGPUTranslation::GetOrCreateShaderModu
   // The WGSL cache key: what was translated, not the SPIR-V bytes (see CreateSPIRVModule). Bump
   // kTranslationVersion when the translator's output changes, so stale cache entries miss.
   static constexpr u64 kTranslationVersion = 3;
-  const u64 key_data[] = {kTranslationVersion, GetShader().GetUcodeDataHash(),
+  // Fragment shaders with memexport alone: 4 since their registers may start from a per-pixel
+  // zero (SPIRVShaderTranslator::IsFragmentMemExportRegisterZeroPerPixel); the other modules
+  // keep their cache entries.
+  static constexpr u64 kFragmentMemExportTranslationVersion = 4;
+  const bool fragment_memexport = GetShader().GetType() == xenos::ShaderType::kPixel &&
+                                  GetShader().GetMemExportEMWritten();
+  const u64 key_data[] = {fragment_memexport ? kFragmentMemExportTranslationVersion
+                                             : kTranslationVersion,
+                          GetShader().GetUcodeDataHash(),
                           u64(GetShader().GetType()), GetModification()};
   const u64 cache_key = XXH3_64bits(key_data, sizeof(key_data)) | 1;
   module_key_ = cache_key;
