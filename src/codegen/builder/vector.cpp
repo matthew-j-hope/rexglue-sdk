@@ -998,6 +998,20 @@ bool Build<PPC_INST_VSRAH>(BuilderContext& ctx) {
   return true;
 }
 
+/** Builds vrlb: each byte of vA rotated left by the low 3 bits of the same byte of vB. */
+template <>
+bool Build<PPC_INST_VRLB>(BuilderContext& ctx) {
+  ctx.Println("\t{{ u8 a[16], b[16];");
+  ctx.Println("\tsimde_mm_storeu_si128((simde__m128i*)a, simde_mm_load_si128((simde__m128i*){}.u8));",
+              ctx.V(ctx.insn.operands[1]));
+  ctx.Println("\tsimde_mm_storeu_si128((simde__m128i*)b, simde_mm_load_si128((simde__m128i*){}.u8));",
+              ctx.V(ctx.insn.operands[2]));
+  ctx.Println("\tfor (int i = 0; i < 16; i++) {{ const u32 sh = b[i] & 7;");
+  ctx.Println("\t\t{}.u8[i] = static_cast<u8>((a[i] << sh) | (a[i] >> ((8 - sh) & 7))); }} }}",
+              ctx.V(ctx.insn.operands[0]));
+  return true;
+}
+
 template <>
 bool Build<PPC_INST_VRLH>(BuilderContext& ctx) {
   auto v_d = ctx.V(ctx.insn.operands[0]);

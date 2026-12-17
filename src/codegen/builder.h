@@ -830,6 +830,8 @@ bool Build<PPC_INST_VSRW>(BuilderContext& ctx);
 template <>
 bool Build<PPC_INST_VSRO>(BuilderContext& ctx);
 template <>
+bool Build<PPC_INST_VRLB>(BuilderContext& ctx);
+template <>
 bool Build<PPC_INST_VRLH>(BuilderContext& ctx);
 template <>
 bool Build<PPC_INST_VRLW>(BuilderContext& ctx);
