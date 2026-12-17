@@ -144,7 +144,15 @@ endif ()
 target_compile_options(excrypt PRIVATE -w)
 
 # TLSF - two level segregated fit allocator (used by GuestAllocator)
-add_library(tlsf STATIC tlsf/tlsf.c)
+# tlsf.c names its static-assert typedefs by pasting `static_assert` with __LINE__. With clang-cl the
+# MSVC headers define static_assert as a macro, the paste forms an invalid token and the build fails,
+# so the build compiles a copy with a plain name instead (the submodule stays untouched).
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tlsf/tlsf.c" _tlsf_source)
+string(REPLACE "_tlsf_glue(static_assert, __LINE__)" "_tlsf_glue(tlsf_static_assertion_, __LINE__)"
+               _tlsf_source "${_tlsf_source}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tlsf_patched/tlsf.c" CONTENT "${_tlsf_source}" @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tlsf/tlsf.c")
+add_library(tlsf STATIC "${CMAKE_CURRENT_BINARY_DIR}/tlsf_patched/tlsf.c")
 target_include_directories(
   tlsf PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/tlsf>
               $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
