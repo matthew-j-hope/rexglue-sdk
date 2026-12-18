@@ -1,5 +1,7 @@
 #include "filesystem/host_file.h"
 
+#include <rex/filesystem/host_read_hook.h>
+
 #include <cwchar>
 #include <format>
 
@@ -88,6 +90,9 @@ Result<std::unique_ptr<HostFile>> HostFile::OpenExisting(const std::filesystem::
 }
 
 Result<size_t> HostFile::Read(u64 offset, std::span<u8> buffer) {
+  if (const HostReadHook hook = GetHostReadHook()) {
+    hook(path_, offset, buffer.size());
+  }
   OVERLAPPED overlapped = OverlappedAt(offset);
   DWORD bytes_read = 0;
   if (!ReadFile(native_, buffer.data(), static_cast<DWORD>(buffer.size()), &bytes_read,

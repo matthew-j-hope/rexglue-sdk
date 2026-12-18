@@ -14,6 +14,7 @@ target_sources(
           crash.cpp
           exception_handler.cpp
           hash.cpp
+          host_read_hook.cpp
           init.cpp
           input_source.cpp
           host_alloc.cpp

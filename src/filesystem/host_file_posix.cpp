@@ -1,5 +1,7 @@
 #include "filesystem/host_file.h"
 
+#include <rex/filesystem/host_read_hook.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -135,6 +137,9 @@ Result<std::unique_ptr<HostFile>> HostFile::OpenExisting(const std::filesystem::
 }
 
 Result<size_t> HostFile::Read(u64 offset, std::span<u8> buffer) {
+  if (const HostReadHook hook = GetHostReadHook()) {
+    hook(path_, offset, buffer.size());
+  }
   const ssize_t count = pread(native_, buffer.data(), buffer.size(), static_cast<off_t>(offset));
   if (count < 0) {
     return Err<size_t>(HostError("read", path_));
