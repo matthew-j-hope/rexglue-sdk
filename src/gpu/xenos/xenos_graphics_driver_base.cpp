@@ -304,6 +304,10 @@ void XenosGraphicsDriverBase::MarkVblank() {
   }
 
   DispatchInterruptCallback(0, 2);
+
+  if (command_processor_) {
+    command_processor_->NotifyVblankHandled();
+  }
 }
 
 void XenosGraphicsDriverBase::ClearCaches() {

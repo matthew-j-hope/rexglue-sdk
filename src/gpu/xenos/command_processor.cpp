@@ -970,6 +970,12 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     ++attempts;
   };
   do {
+    // Read before the value: an interrupt that clears it after this still ends the wait below.
+    u64 vblanks_seen;
+    {
+      std::lock_guard lock(vblank_mutex_);
+      vblanks_seen = vblank_handled_;
+    }
     u32 value = 0;
     if (is_memory) {
       value = LoadAcquire(physical_memory_, poll_reg_addr & ~static_cast<u32>(0x3));
@@ -1017,7 +1023,13 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         if (!graphics_system_->IsVSyncEnabled()) {
           back_off();
         } else {
-          rex::platform::SleepFor(std::chrono::milliseconds(wait / 0x100));
+          // The value usually changes in the title's vblank interrupt: wake when one has run.
+          // Polling with sleeps missed frames where sleeps overshoot (a 1 ms sleep in a browser
+          // worker lasts about 7 ms).
+          std::unique_lock lock(vblank_mutex_);
+          vblank_signal_.wait_for(lock, std::chrono::milliseconds(wait / 0x100), [&] {
+            return vblank_handled_ != vblanks_seen || !worker_running_;
+          });
         }
         rex::platform::SyncMemory();
         ReturnFromWait();
@@ -1035,6 +1047,14 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   } while (!matched);
 
   return true;
+}
+
+void CommandProcessor::NotifyVblankHandled() {
+  {
+    std::lock_guard lock(vblank_mutex_);
+    ++vblank_handled_;
+  }
+  vblank_signal_.notify_all();
 }
 
 bool CommandProcessor::ExecutePacketType3_REG_RMW(memory::RingBuffer* reader,

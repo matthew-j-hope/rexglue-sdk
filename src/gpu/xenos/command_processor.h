@@ -15,6 +15,7 @@
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -97,6 +98,12 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   void IncrementCounter() {
     CallInThread([this] { counter_++; });
   }
+
+  /**
+   * Called after the title's vertical blank interrupt has run: wakes a WAIT_REG_MEM that waits
+   * for it (the title's swap throttling), so the wait ends at once rather than at its next poll.
+   */
+  void NotifyVblankHandled();
 
   Shader* GetActiveVertexShader() const { return active_vertex_shader_; }
   Shader* GetActivePixelShader() const { return active_pixel_shader_; }
@@ -389,6 +396,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   std::vector<u32> me_bin_;
 
   u32 counter_ = 0;
+
+  // Vertical blank interrupts handled so far; WAIT_REG_MEM with vsync waits on the signal.
+  std::mutex vblank_mutex_;
+  std::condition_variable vblank_signal_;
+  u64 vblank_handled_ = 0;
 
   u32 primary_buffer_ptr_ = 0;
   u32 primary_buffer_size_ = 0;
